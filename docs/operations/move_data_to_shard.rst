@@ -47,10 +47,12 @@ The command will do its thing in several steps:
 Locking and concurrency
 -----------------------
 Be precise about what the command protects. With a mapping model configured, only the mapping objects being moved are
-locked (exclusively) and put into MAINTENANCE - the source and target shards themselves stay ACTIVE, and other
-tenants on either shard keep working throughout. Without a mapping model, the source shard is locked and put into
-maintenance; the target shard never is. Requests holding a shard's shared advisory lock inside a transaction finish
-before the exclusive lock is granted.
+locked (exclusively, on every node) and put into MAINTENANCE - the source and target shards themselves stay ACTIVE, and
+other tenants on either shard keep working throughout. A request takes the shared lock of its mapping value on the node
+where the mapping table is read (the primary node unless :ref:`route_to_primary_db <route_to_primary_db>` is set to
+False), so every node has to be reachable while the command runs. Without a mapping model, the source shard is locked
+and put into maintenance; the target shard never is. Requests holding a shard's shared advisory lock inside a
+transaction finish before the exclusive lock is granted.
 
 Because the target shard stays live, its sequences may advance while the move runs; the sequence reset at the end
 only ever moves a sequence forward, never back, so a concurrent writer's ids are not reissued. Id *collisions* with

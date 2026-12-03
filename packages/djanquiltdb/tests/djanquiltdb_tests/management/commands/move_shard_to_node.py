@@ -424,12 +424,12 @@ class MoveShardToNodeTransactionTestCase(OverrideMirroredRoutingMixin, ShardingT
         self.source_shard.refresh_from_db()
         self.assertEqual(self.source_shard.state, State.ACTIVE)
 
-    def test_a_use_shard_for_that_holds_the_lock_of_the_shard_can_take_the_lock_of_its_mapping_during_a_move(self):
+    def test_a_use_shard_that_holds_the_lock_of_the_shard_can_take_the_lock_of_its_mapping_during_a_move(self):
         """
-        Case: A second database session holds the shared lock of the source shard, as a request that is entered in
-              use_shard_for() does while it waits for the lock of its mapping value. Run pre_execution and
-              post_execution in a thread, and let the second session take the shared lock of the mapping value while
-              pre_execution waits for its lock.
+        Case: A second database session holds the shared lock of the source shard, as a request that enters use_shard
+              with the shard and a mapping value does while it waits for the lock of the mapping value. Run
+              pre_execution and post_execution in a thread, and let the second session take the shared lock of the
+              mapping value while pre_execution waits for its lock.
         Expected: The second session gets the lock of the mapping value, because pre_execution takes the lock of the
                   shard before the locks of the mappings. The request can finish and release the lock of the shard, so
                   the request and the command do not wait for each other.
@@ -1729,9 +1729,9 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
         """
         Case: Call pre_execution with a mapping_model, for a shard with a mapping object for the mapping value 4242,
               whose primary key is another number.
-        Expected: The command locks the shard first, and then `mapping_4242`, which is the lock name that
-                  use_shard_for() and move_data_to_shard use for the mapping value. The name has the mapping value, not
-                  the primary key of the mapping object. use_shard_for() takes the locks in the same order.
+        Expected: The command locks the shard first, and then `mapping_4242` on each of the two nodes, which is the lock
+                  name that use_shard_for() and move_data_to_shard use for the mapping value. The name has the mapping
+                  value, not the primary key of the mapping object.
         """
         organization_shard = OrganizationShard.objects.create(
             shard=self.source_shard, organization_id=4242, state=State.ACTIVE
@@ -1746,6 +1746,7 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
             mock_acquire_lock.call_args_list,
             [
                 mock.call(key='shard_{}'.format(self.source_shard.id), shared=False),
+                mock.call(key='mapping_4242', shared=False),
                 mock.call(key='mapping_4242', shared=False),
             ],
         )
@@ -1892,6 +1893,7 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
 
         mock_release_lock.assert_has_calls(
             [
+                mock.call(key='mapping_4242', shared=False),
                 mock.call(key='mapping_4242', shared=False),
                 mock.call(key='shard_{}'.format(self.source_shard.id), shared=False),
             ]

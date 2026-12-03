@@ -1419,14 +1419,18 @@ class MoveDataToShardTestCase(ShardingTestCase):
     def test_pre_execution_with_mapping(self, mock_acquire_lock):
         """
         Case: Call pre_execution with a mapping_model.
-        Expected: The organization's mapping object to be put into maintenance, old state saved.
+        Expected: The organization's mapping object to be put into maintenance, old state saved, and the lock of its
+                  mapping value taken on each of the two nodes.
         """
         self.command.pre_execution(root_objects=[self.organization_1])
 
         self.organization_shard1.refresh_from_db()
         self.assertEqual(self.organization_shard1.state, State.MAINTENANCE)
         self.assertEqual(self.command.old_source_state, {self.organization_1.id: State.ACTIVE})
-        mock_acquire_lock.assert_called_once_with(key='mapping_{}'.format(self.organization_1.id), shared=False)
+        self.assertEqual(
+            mock_acquire_lock.call_args_list,
+            [mock.call(key='mapping_{}'.format(self.organization_1.id), shared=False)] * 2,
+        )
 
     @override_settings(
         QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
@@ -1475,8 +1479,8 @@ class MoveDataToShardTestCase(ShardingTestCase):
     def test_post_execution_with_mapping(self, mock_release_lock):
         """
         Case: Call post_execution with a mapping_model.
-        Expected: The organization's mapping object's state to be restored and the lock to be released.
-                  And The shard to be moved as well.
+        Expected: The organization's mapping object's state to be restored and the lock to be released on each of the
+                  two nodes, and the shard to be moved as well.
         """
         self.command.old_source_state[self.command.root_object_id] = State.ACTIVE
         self.organization_shard1.state = State.MAINTENANCE
@@ -1489,7 +1493,10 @@ class MoveDataToShardTestCase(ShardingTestCase):
         self.assertEqual(self.organization_shard1.state, State.ACTIVE)
         self.assertEqual(self.organization_shard1.shard, self.target_shard)
 
-        mock_release_lock.assert_called_once_with(key='mapping_{}'.format(self.organization_1.id), shared=False)
+        self.assertEqual(
+            mock_release_lock.call_args_list,
+            [mock.call(key='mapping_{}'.format(self.organization_1.id), shared=False)] * 2,
+        )
 
     @override_settings(
         QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
@@ -1529,6 +1536,72 @@ class MoveDataToShardTestCase(ShardingTestCase):
         mock_release_lock.assert_any_call(key='mapping_{}'.format(self.organization_1.id), shared=False)
         mock_release_lock.assert_any_call(key='mapping_{}'.format(self.organization_2.id), shared=False)
         mock_release_lock.assert_any_call(key='mapping_{}'.format(self.organization_3.id), shared=False)
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_restores_every_mapping_object_when_the_first_release_raises(self):
+        """
+        Case: Call post_execution with a mapping_model for two mapping objects in maintenance, while the first release
+              of an advisory lock raises DatabaseError.
+        Expected: Both mapping objects have their old state and the target shard, the lock of each of the two mapping
+                  values is released on each of the two nodes, and the DatabaseError is raised.
+        """
+        self.command.old_source_state = {self.organization_1.id: State.ACTIVE, self.organization_2.id: State.ACTIVE}
+        OrganizationShard.objects.update(state=State.MAINTENANCE)
+
+        released_keys = []
+
+        def raise_on_the_first_release(key, shared):
+            released_keys.append(key)
+            if len(released_keys) == 1:
+                raise DatabaseError('The node is unreachable.')
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=raise_on_the_first_release,
+        ):
+            with self.assertRaisesMessage(DatabaseError, 'The node is unreachable.'):
+                self.command.post_execution(succeeded=True)
+
+        self.organization_shard1.refresh_from_db()
+        self.organization_shard2.refresh_from_db()
+
+        self.assertEqual(self.organization_shard1.state, State.ACTIVE)
+        self.assertEqual(self.organization_shard2.state, State.ACTIVE)
+        self.assertEqual(self.organization_shard1.shard, self.target_shard)
+        self.assertEqual(self.organization_shard2.shard, self.target_shard)
+        self.assertEqual(
+            released_keys,
+            ['mapping_{}'.format(self.organization_1.id)] * 2 + ['mapping_{}'.format(self.organization_2.id)] * 2,
+        )
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_raises_the_error_of_the_first_release_when_every_release_raises(self):
+        """
+        Case: Call post_execution with a mapping_model for two mapping objects in maintenance, while every release of
+              an advisory lock raises a DatabaseError with its own number.
+        Expected: Each of the four releases is tried, and the DatabaseError of the first release is raised.
+        """
+        self.command.old_source_state = {self.organization_1.id: State.ACTIVE, self.organization_2.id: State.ACTIVE}
+        OrganizationShard.objects.update(state=State.MAINTENANCE)
+
+        released_keys = []
+
+        def raise_on_every_release(key, shared):
+            released_keys.append(key)
+            raise DatabaseError('Release {} failed.'.format(len(released_keys)))
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=raise_on_every_release,
+        ):
+            with self.assertRaisesMessage(DatabaseError, 'Release 1 failed.'):
+                self.command.post_execution(succeeded=True)
+
+        self.assertEqual(len(released_keys), 4)
 
     @mock.patch('djanquiltdb.management.commands.move_data_to_shard.Command.copy_data', side_effect=DatabaseError)
     @mock.patch('djanquiltdb.management.commands.move_data_to_shard.Command.post_execution')

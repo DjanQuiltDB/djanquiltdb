@@ -17,14 +17,15 @@ from djanquiltdb import ShardingMode, State
 from djanquiltdb.collector import SimpleCollector
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
+    acquire_exclusive_lock_of_mapping_value_on_every_node,
     disable_signals,
     get_all_sharded_models,
     get_mapping_class,
     get_model_sharding_mode,
     get_primary_db_alias,
     get_shard_class,
-    mapping_lock_key,
     pgtrigger_triggers_ignored,
+    release_exclusive_lock_of_mapping_value_on_every_node,
     shard_lock_key,
     transaction_for_nodes,
     use_shard,
@@ -488,9 +489,9 @@ class Command(BaseCommand):
     def pre_execution(self, root_objects):
         """
         Runs before the transaction of the move starts. With a mapping model, takes the exclusive advisory lock of the
-        mapping value of each root object, which is the id of the root object, and puts the mapping object of that
-        mapping value in maintenance. Without a mapping model, takes the exclusive advisory lock of the source shard and
-        puts the source shard in maintenance.
+        mapping value of each root object, which is the id of the root object, on every node, and puts the mapping
+        object of that mapping value in maintenance. Without a mapping model, takes the exclusive advisory lock of the
+        source shard on the node of the shard and puts the source shard in maintenance.
 
         An exclusive lock waits until every use_shard that holds the shared lock of the same key is left, and makes each
         use_shard that is entered later wait until the command releases the lock.
@@ -510,7 +511,7 @@ class Command(BaseCommand):
                 mapping_object = mapping_model.objects.for_target(root_object_id)
 
                 # Take the exclusive advisory lock of the mapping value, whose shared lock use_shard_for() takes.
-                source_connection.acquire_advisory_lock(key=mapping_lock_key(root_object_id), shared=False)
+                acquire_exclusive_lock_of_mapping_value_on_every_node(root_object_id)
 
                 self.old_source_state[root_object_id] = mapping_object.state
                 mapping_object.state = State.MAINTENANCE
@@ -529,15 +530,17 @@ class Command(BaseCommand):
     def post_execution(self, succeeded):
         """
         Runs after the move, whether the move succeeds, fails, or is cancelled at the confirmation. With a mapping
-        model, restores the state of each mapping object that pre_execution puts in maintenance, points the mapping
-        object to the target shard when the move succeeds, and releases the lock of its mapping value. Without a mapping
-        model, restores the state of the source shard and releases the lock of the source shard.
+        model, restores the state of each mapping object that pre_execution puts in maintenance, and points the mapping
+        object to the target shard when the move succeeds. Only then does it release the lock of each mapping value.
+        When a release raises, this method goes on with the other releases and raises the first error afterwards, so
+        that a node that cannot be reached leaves no mapping object in maintenance. Without a mapping model, restores
+        the state of the source shard and releases the lock of the source shard.
         """
         source_connection = connections[self.source_shard.node_name]
         mapping_model = get_mapping_class()
 
         if mapping_model:
-            # The loop reads the mapping values and the old states from old_source_state, so the root objects are not
+            # The loops read the mapping values and the old states from old_source_state, so the root objects are not
             # read from the shards.
             for root_object_id, state in self.old_source_state.items():
                 mapping_object = mapping_model.objects.for_target(root_object_id)
@@ -548,8 +551,17 @@ class Command(BaseCommand):
 
                 mapping_object.save(update_fields=['state', 'shard'])
 
-                # Release the exclusive advisory lock
-                source_connection.release_advisory_lock(key=mapping_lock_key(root_object_id), shared=False)
+            first_error = None
+
+            for root_object_id in self.old_source_state:
+                try:
+                    release_exclusive_lock_of_mapping_value_on_every_node(root_object_id)
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+
+            if first_error is not None:
+                raise first_error
         else:
             # pre_execution records the old state of the source shard just before it puts the shard in maintenance. When
             # pre_execution fails before that point, the shard is not in maintenance and has no state to restore.

@@ -174,8 +174,11 @@ class BaseUseShardForMiddleware(_BaseShardMiddleware):
             return self.process_exception(request, exception)
 
     def _enable_shard_for(self, request, target_value):
-        shard_context_manager = self.set_shard_context_manager(request, use_shard_for(target_value))
+        # use_shard_for() reads the mapping value when it is entered, so the request gets the context manager once it
+        # is entered. A request whose shard cannot be entered then has no context manager to leave.
+        shard_context_manager = use_shard_for(target_value)
         shard_context_manager.enable()
+        self.set_shard_context_manager(request, shard_context_manager)
 
 
 # noinspection PyAbstractClass

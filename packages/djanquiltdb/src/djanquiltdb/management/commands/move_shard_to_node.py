@@ -12,6 +12,7 @@ from djanquiltdb import ShardingMode, State
 from djanquiltdb.options import ShardOptions
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
+    acquire_exclusive_lock_of_mapping_value_on_every_node,
     create_schema_on_node,
     get_all_databases,
     get_all_public_models,
@@ -20,7 +21,7 @@ from djanquiltdb.utils import (
     get_model_sharding_mode,
     get_primary_db_alias,
     get_shard_class,
-    mapping_lock_key,
+    release_exclusive_lock_of_mapping_value_on_every_node,
     shard_lock_key,
     transaction_for_nodes,
 )
@@ -151,15 +152,16 @@ class Command(BaseCommand):
 
     def pre_execution(self):
         """
-        Runs before the move. Takes the exclusive advisory lock of the source shard and puts the source shard in
-        maintenance. Then, for each mapping object of the source shard, takes the exclusive advisory lock of its mapping
-        value and puts the mapping object in maintenance.
+        Runs before the move. Takes the exclusive advisory lock of the source shard on the node of the shard and puts
+        the source shard in maintenance. Then, for each mapping object of the source shard, takes the exclusive advisory
+        lock of its mapping value on every node and puts the mapping object in maintenance.
 
         An exclusive lock waits until every use_shard that holds the shared lock of the same key is left, and makes each
-        use_shard that is entered later wait until the command releases the lock. use_shard_for() takes the lock of the
-        shard before the lock of the mapping value, and so does this method. A use_shard_for() that holds the lock of
-        the shard can then always take the lock of its mapping value and be left, so the command and the
-        use_shard_for() do not wait for each other.
+        use_shard that is entered later wait until the command releases the lock. A use_shard that is given the shard
+        and a mapping value takes the lock of the shard before the lock of the mapping value, as this method does, so it
+        can always take the lock of its mapping value and be left. use_shard_for() takes the lock of the mapping value
+        first, and does not wait for the lock of the shard. So the command and the use_shard contexts do not wait for
+        each other.
         """
         source_connection = connections[self.source_shard.node_name]
         mapping_model = get_mapping_class()
@@ -183,7 +185,7 @@ class Command(BaseCommand):
                 # foreign key, serializable_value() returns the value that the field stores without reading the related
                 # row.
                 mapping_value = mapping_object.serializable_value(mapping_model.mapping_field)
-                source_connection.acquire_advisory_lock(key=mapping_lock_key(mapping_value), shared=False)
+                acquire_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
 
                 self.old_source_states[mapping_object.id] = mapping_object.state
                 mapping_object.state = State.MAINTENANCE
@@ -625,7 +627,7 @@ class Command(BaseCommand):
 
                 # Release the exclusive advisory lock
                 mapping_value = mapping_object.serializable_value(mapping_model.mapping_field)
-                source_connection.release_advisory_lock(key=mapping_lock_key(mapping_value), shared=False)
+                release_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
 
         # Restore the state of the source shard, and set the node of the shard to the target node when the move
         # succeeds. pre_execution records the old state of the source shard just before it puts the shard in

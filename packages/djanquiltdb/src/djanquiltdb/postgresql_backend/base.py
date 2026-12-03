@@ -1842,6 +1842,14 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """
         self._get_lock_cursor().release_advisory_lock_for_each_key(keys, shared=shared)
 
+    def try_to_acquire_shared_advisory_lock(self, key, xact=False):
+        """
+        Sets a shared advisory lock on ``key``, session-scoped or transaction-scoped, unless another session holds or
+        waits for the exclusive lock of ``key``, and returns whether it set the lock. Like acquire_advisory_lock, this
+        method uses a cursor that does not set the search_path.
+        """
+        return self._get_lock_cursor().try_to_acquire_shared_advisory_lock(key, xact=xact)
+
     def _get_lock_cursor(self):
         """
         Returns a cursor for the advisory lock statements. Like _cursor(), this method closes the connection when errors
@@ -2065,17 +2073,3 @@ class ShardDatabaseWrapper(DatabaseWrapper):
     def alias(self, value):
         if value != self._main_connection.alias:
             raise ValueError('The alias is managed by the main connection and cannot be changed.')
-
-    def acquire_locks(self, shared=True):
-        lock_keys = self.shard_options.lock_keys
-
-        if lock_keys:
-            # Inside a transaction the locks are transaction-scoped, so the rollback a failure inside the context
-            # forces releases them; see LockCursorWrapperMixin._lock for the rationale.
-            self.acquire_advisory_lock_for_each_key(lock_keys, shared=shared, xact=self.in_atomic_block)
-
-    def release_locks(self, shared=True):
-        lock_keys = self.shard_options.lock_keys
-
-        if lock_keys:
-            self.release_advisory_lock_for_each_key(lock_keys, shared=shared)

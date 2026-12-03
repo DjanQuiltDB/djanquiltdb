@@ -3,10 +3,11 @@ from unittest import mock
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db import OperationalError
+from django.db import OperationalError, connections
 from django.http import HttpResponse
 from django.test import SimpleTestCase, override_settings
 from django.test.client import RequestFactory
+from django.test.utils import CaptureQueriesContext
 from django.views.generic import TemplateView, View
 
 from djanquiltdb.db import connection
@@ -457,6 +458,30 @@ class BaseUseShardMiddlewareTestCase(ShardingTestCase):
                 SecondUseShardMiddleware: mock_use_shard_value,
             },
         )
+
+
+class UseShardForMiddlewareQueriesTestCase(ShardingTransactionTestCase):
+    def test_a_request_reads_the_mapping_table_once(self):
+        """
+        Case: The middleware processes a request and its response for the mapping value 1, outside a transaction.
+        Expected: One query on the mapping table, because use_shard_for reads the mapping value once, under its lock.
+        """
+        create_template_schema('default')
+        shard = Shard.objects.create(
+            alias='test_shard', schema_name='test_schema', node_name='default', state=State.ACTIVE
+        )
+        OrganizationShard.objects.create(organization_id=1, shard=shard, state=State.ACTIVE)
+        request, response = RequestFactory().get('/'), HttpResponse()
+        middleware = UseShardForMiddleware(lambda request: None)
+
+        with CaptureQueriesContext(connections['default']) as captured:
+            middleware.process_request(request)
+            middleware.process_response(request, response)
+
+        mapping_table_queries = [
+            query['sql'] for query in captured.captured_queries if '"example_organizationshard"' in query['sql']
+        ]
+        self.assertEqual(len(mapping_table_queries), 1)
 
 
 class BaseUseShardForMiddlewareTestCase(ShardingTestCase):

@@ -74,6 +74,16 @@ class LockCursorWrapperMixin:
         function = 'pg_advisory_unlock{}'.format('_shared' if shared else '')
         return self._execute_function_for_each_key(function, keys)
 
+    def try_to_acquire_shared_advisory_lock(self, key, xact=False):
+        """
+        Sets a shared advisory lock on ``key`` unless another session holds or waits for the exclusive lock of ``key``,
+        session-scoped by default or, with xact=True, scoped to the current transaction. Returns whether it set the
+        lock. Unlike acquire_advisory_lock, it does not wait for the lock.
+        """
+        function = 'pg_try_advisory{}_lock_shared'.format('_xact' if xact else '')
+        self._execute_function_for_each_key(function, [key])
+        return self.fetchone()[0]
+
     def _execute_function_for_each_key(self, function, keys):
         """
         Runs one statement that calls ``function`` once for each of ``keys``, with the number that get_int_from_key()

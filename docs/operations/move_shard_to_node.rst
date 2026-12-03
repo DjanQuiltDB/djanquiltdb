@@ -14,9 +14,12 @@ Command usage
 
 Steps
 -----
-1. Acquire an exclusive advisory lock on the shard (and on each of its mapping objects, if a mapping model is
-   configured), and put them into MAINTENANCE. The exclusive lock waits for in-flight requests, which hold shared
-   locks for the length of their transactions, and blocks new ones.
+1. Acquire an exclusive advisory lock on the shard, on the node of the shard, and put the shard into MAINTENANCE. Then,
+   if a mapping model is configured, acquire an exclusive advisory lock on each of its mapping objects, on every node,
+   and put them into MAINTENANCE. A request takes the shared lock of its mapping value on the node where the mapping
+   table is read (the primary node unless :ref:`route_to_primary_db <route_to_primary_db>` is set to False), so every
+   node has to be reachable. The exclusive locks wait for in-flight requests, which hold shared locks for the length of
+   their transactions, and block new ones.
 
 2. Inside one transaction spanning both nodes: create the schema on the target node by cloning its template, copy
    every table's rows over, retarget relations that point at PUBLIC models (whose ids may differ per node), move every

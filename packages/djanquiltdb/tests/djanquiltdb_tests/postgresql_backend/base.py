@@ -25,7 +25,6 @@ from djanquiltdb.utils import (
     create_template_schema,
     get_template_name,
     use_shard,
-    use_shard_for,
 )
 from djanquiltdb_tests import (
     ShardingTestCase,
@@ -1393,11 +1392,47 @@ class AdvisoryLockingTestCase(ShardingTransactionTestCase):
         self.assertTrue(self.get_lock(self.connection2, 'test'))
         self.assertTrue(self.get_lock(self.connection2, 'test2'))
 
-    def test_use_shard_for_locks_and_unlocks_both_keys_in_one_statement_each(self):
+    def test_try_to_acquire_shared_advisory_lock_of_a_free_key(self):
         """
-        Case: Enter and leave use_shard_for outside a transaction.
+        Case: Try to take the shared lock of a key that no session holds.
+        Expected: True, in one statement, and another session cannot take the exclusive lock until the lock is released.
+        """
+        with CaptureQueriesContext(self.connection1) as captured:
+            self.assertTrue(self.connection1.try_to_acquire_shared_advisory_lock('test'))
+
+        self.assertEqual(len(captured.captured_queries), 1)
+        self.assertFalse(self.get_lock(self.connection2, 'test'))
+
+        self.connection1.release_advisory_lock(key='test', shared=True)
+        self.assertTrue(self.get_lock(self.connection2, 'test'))
+
+    def test_try_to_acquire_shared_advisory_lock_of_a_key_that_another_session_holds_exclusively(self):
+        """
+        Case: Another session holds the exclusive lock of a key. Try to take the shared lock of that key.
+        Expected: False, without waiting for the lock.
+        """
+        self.connection2.acquire_advisory_lock(key='test', shared=False)
+        self.addCleanup(self.connection2.release_advisory_lock, key='test', shared=False)
+
+        self.assertFalse(self.connection1.try_to_acquire_shared_advisory_lock('test'))
+
+    def test_try_to_acquire_shared_advisory_lock_inside_a_transaction(self):
+        """
+        Case: Inside a transaction, try to take the shared lock of a key that no session holds, and commit.
+        Expected: True, and the lock is transaction-scoped: another session cannot take the exclusive lock before the
+                  commit, and can after it.
+        """
+        with transaction.atomic(using=self.connection1.alias):
+            self.assertTrue(self.connection1.try_to_acquire_shared_advisory_lock('test', xact=True))
+            self.assertFalse(self.get_lock(self.connection2, 'test'))
+
+        self.assertTrue(self.get_lock(self.connection2, 'test'))
+
+    def test_use_shard_with_a_mapping_value_locks_and_unlocks_both_keys_in_one_statement_each(self):
+        """
+        Case: Enter and leave use_shard with a shard on the primary node and a mapping value, outside a transaction.
         Expected: One statement takes the shared locks of the shard and of the mapping value, and one statement releases
-                  them, both in that order. After use_shard_for is left, another session can get both locks.
+                  them, both in that order. After use_shard is left, another session can get both locks.
         """
         create_template_schema('default')
         shard = Shard.objects.create(node_name='default', schema_name='test_schema', alias='test', state=State.ACTIVE)
@@ -1406,7 +1441,7 @@ class AdvisoryLockingTestCase(ShardingTransactionTestCase):
         mapping_key = LockCursorWrapperMixin.get_int_from_key('mapping_1')
 
         with CaptureQueriesContext(self.connection1) as captured:
-            with use_shard_for(1):
+            with use_shard(shard, mapping_value=1):
                 pass
 
         self.assertEqual(
@@ -1696,78 +1731,6 @@ class ShardDatabaseWrapperTestCase(ShardingTransactionTestCase):
 
         with self.assertRaisesMessage(ValueError, 'The alias is managed by the main connection and cannot be changed.'):
             connection_.alias = 'other'
-
-    @mock.patch.object(ShardDatabaseWrapper, 'acquire_advisory_lock_for_each_key')
-    def test_acquire_locks(self, mock_acquire_locks):
-        """
-        Case: Acquire lock on a ShardDatabaseWrapper while having a shard_id set on ShardOptions
-        Expected: Lock keys from the ShardOptions used to call acquire_advisory_lock_for_each_key
-        """
-        shard_options = ShardOptions(node_name='default', schema_name=self.shard.schema_name, shard_id=self.shard.id)
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.acquire_locks()
-        mock_acquire_locks.assert_called_once_with(['shard_{}'.format(self.shard.id)], shared=True, xact=False)
-
-    @mock.patch.object(ShardDatabaseWrapper, 'acquire_advisory_lock_for_each_key')
-    def test_acquire_locks_with_mapping_value(self, mock_acquire_locks):
-        """
-        Case: Acquire lock on a ShardDatabaseWrapper while having a shard_id and a mapping value set on ShardOptions
-        Expected: acquire_advisory_lock_for_each_key called once, with both lock keys from the ShardOptions
-        """
-        shard_options = ShardOptions(
-            node_name='default', schema_name=self.shard.schema_name, shard_id=self.shard.id, mapping_value=42
-        )
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.acquire_locks()
-        mock_acquire_locks.assert_called_once_with(
-            ['shard_{}'.format(self.shard.id), 'mapping_42'], shared=True, xact=False
-        )
-
-    @mock.patch.object(ShardDatabaseWrapper, 'acquire_advisory_lock_for_each_key')
-    def test_acquire_locks_without_lock_keys(self, mock_acquire_locks):
-        """
-        Case: Acquire lock on a ShardDatabaseWrapper whose ShardOptions have no shard_id and no mapping value
-        Expected: acquire_advisory_lock_for_each_key not called
-        """
-        shard_options = ShardOptions(node_name='default', schema_name=self.shard.schema_name)
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.acquire_locks()
-        self.assertFalse(mock_acquire_locks.called)
-
-    @mock.patch.object(ShardDatabaseWrapper, 'release_advisory_lock_for_each_key')
-    def test_release_locks(self, mock_release_locks):
-        """
-        Case: Release lock on a ShardDatabaseWrapper while having a shard_id set on ShardOptions
-        Expected: Lock keys from the ShardOptions used to call release_advisory_lock_for_each_key
-        """
-        shard_options = ShardOptions(node_name='default', schema_name=self.shard.schema_name, shard_id=self.shard.id)
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.release_locks()
-        mock_release_locks.assert_called_once_with(['shard_{}'.format(self.shard.id)], shared=True)
-
-    @mock.patch.object(ShardDatabaseWrapper, 'release_advisory_lock_for_each_key')
-    def test_release_locks_with_mapping_value(self, mock_release_locks):
-        """
-        Case: Release lock on a ShardDatabaseWrapper while having a shard_id and a mapping value set on ShardOptions
-        Expected: release_advisory_lock_for_each_key called once, with both lock keys from the ShardOptions
-        """
-        shard_options = ShardOptions(
-            node_name='default', schema_name=self.shard.schema_name, shard_id=self.shard.id, mapping_value=42
-        )
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.release_locks()
-        mock_release_locks.assert_called_once_with(['shard_{}'.format(self.shard.id), 'mapping_42'], shared=True)
-
-    @mock.patch.object(ShardDatabaseWrapper, 'release_advisory_lock_for_each_key')
-    def test_release_locks_without_lock_keys(self, mock_release_locks):
-        """
-        Case: Release lock on a ShardDatabaseWrapper whose ShardOptions have no shard_id and no mapping value
-        Expected: release_advisory_lock_for_each_key not called
-        """
-        shard_options = ShardOptions(node_name='default', schema_name=self.shard.schema_name)
-        connection_ = ShardDatabaseWrapper(self.connection, shard_options)
-        connection_.release_locks()
-        self.assertFalse(mock_release_locks.called)
 
     def test_lock_on_execute(self):
         """

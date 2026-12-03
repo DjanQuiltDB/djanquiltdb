@@ -86,6 +86,8 @@ the schemas of the shards. The mapping field can be a foreign key to a public or
 ``use_shard_for()`` and ``get_shard_for()`` then take a model instance as well as the value that the field stores: the
 primary key of the instance, or the field that ``to_field`` names on the foreign key.
 
+.. _route_to_primary_db:
+
 ``route_to_primary_db``
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -96,7 +98,9 @@ finds the shard that the command moved the data to as soon as the command is don
 With ``route_to_primary_db=False``, the mapping table is read on the active node, like every other mirrored model.
 The copy of the active node can be behind the primary node, as the replication lag section of
 :doc:`/operations/move_data_to_shard` describes. The mapping model is mirrored, so it is written on the primary node
-either way.
+either way. ``use_shard_for()`` takes the lock of its mapping value on the node where it reads the mapping table, so
+with ``route_to_primary_db=False`` and another node active, it runs statements on the primary node only when the shard
+is there.
 
 
 Finding and entering the shard of a value
@@ -111,8 +115,9 @@ Finding and entering the shard of a value
 
 ``get_shard_for(value)`` returns the shard without entering it. Both raise ``StateException`` when the row or its shard
 is in maintenance, unless ``active_only_schemas=False`` (``active_only=False`` for ``get_shard_for()``), and the
-``DoesNotExist`` of the mapping model when the table has no row for the value. ``get_shard_for(value, field=...)``
-looks up the row on another unique field of the mapping model than the mapping field.
+``DoesNotExist`` of the mapping model when the table has no row for the value. ``use_shard_for()`` reads the row when it
+is entered, so it raises these exceptions when it is entered, not when it is constructed. ``get_shard_for(value,
+field=...)`` looks up the row on another unique field of the mapping model than the mapping field.
 
 ``ShardOptions.from_shard(shard, check_active_mapping_values=True)`` refuses a shard that has a row in maintenance,
 also when the shard itself is active.
@@ -135,18 +140,42 @@ The queryset
 Locks and the move commands
 ---------------------------
 
-``use_shard_for()`` takes two shared advisory locks while it is entered: the lock of the shard, as ``use_shard()``
-takes, and the lock of the mapping value. The name of the lock of a mapping value has the value that the mapping field
-stores, so a model instance and its stored value take the same lock.
+``use_shard_for()`` takes two shared advisory locks while it is entered: the lock of the mapping value, on the node
+where the mapping table is read (the primary node unless :ref:`route_to_primary_db <route_to_primary_db>` is set to
+False), and the lock of the shard, on the node of the shard, as ``use_shard()`` takes it. The name of the lock of a
+mapping value has the value that the mapping field stores, so a model instance and its stored value take the same
+lock. The move commands take the exclusive lock of a mapping value on every node, so every node has to be reachable
+while they run.
 
-The move commands take the exclusive locks of what they change, so they wait for the ``use_shard_for()`` contexts that
-are entered, and the contexts that are entered later wait for the command:
+``use_shard_for()`` takes the lock of the mapping value first, and then reads the row of its value, once. The move
+commands take the exclusive locks of what they change, so they wait for the ``use_shard_for()`` contexts that are
+entered, and the contexts that are entered later wait for the command:
 
 * ``move_data_to_shard`` takes the exclusive lock of the mapping value that it moves, puts its row in maintenance,
   copies the data, and then points the row at the target shard and gives it back its state. The other values of both
-  shards stay active. See :doc:`/operations/move_data_to_shard`.
-* ``move_shard_to_node`` takes the exclusive lock of the shard and of each of its mapping values, and puts the shard and
-  its rows in maintenance until the shard is on its new node. See :doc:`/operations/move_shard_to_node`.
+  shards stay active. A ``use_shard_for()`` that waits for the lock reads the row once the command is done, and enters
+  the target shard. See :doc:`/operations/move_data_to_shard`.
+* ``move_shard_to_node`` takes the exclusive lock of the shard, puts the shard in maintenance, and then takes the
+  exclusive lock of each of its mapping values and puts their rows in maintenance until the shard is on its new node. A
+  ``use_shard_for()`` that is entered in the meantime reads the shard in maintenance, and raises ``StateException``.
+  See :doc:`/operations/move_shard_to_node`.
 
-After a ``use_shard_for()`` gets its locks, it reads the row of its value again, and raises ``StateException`` when a
-move command changed the row in the meantime.
+``use_shard_for()`` does not wait for the lock of the shard: a move command that holds it waits for the locks of the
+mapping values, so waiting for it would make both wait for each other. When a move command holds or waits for the lock
+of the shard, ``use_shard_for()`` raises ``StateException`` with the state ``MAINTENANCE``, also when
+``active_only_schemas`` is False. PostgreSQL does not grant a shared lock without waiting while another session waits
+for the exclusive lock, so ``use_shard_for()`` also raises while the command still waits for the requests in the shard
+to end, and the shard is still active.
+
+Inside a transaction, ``use_shard_for()`` takes the lock of the mapping value for the transaction, and PostgreSQL holds
+it until the transaction ends, also after ``use_shard_for()`` is left and also when entering it raises. A move command
+of that mapping value waits until then, and ``move_shard_to_node`` keeps the shard in maintenance while it waits. Keep
+such a transaction short, and do not enter ``use_shard()`` of the same shard later in it: ``move_shard_to_node`` holds
+the lock of the shard while it waits for the lock of the mapping value, so the two would wait for each other.
+PostgreSQL cannot detect this when the lock of the mapping value and the lock of the shard are on different nodes.
+
+``use_shard(shard, mapping_value=...)`` takes the same two locks, so keep such a transaction short for it as well. A
+transaction that is open on the primary node only, while the shard is on another node, keeps the lock of the mapping
+value until it ends, but the lock of the shard is released when ``use_shard()`` is left. So do not enter
+``use_shard(shard, mapping_value=...)`` of the same shard twice in such a transaction: the second entry waits for the
+lock of the shard, which ``move_shard_to_node`` holds while it waits for the lock of the mapping value.

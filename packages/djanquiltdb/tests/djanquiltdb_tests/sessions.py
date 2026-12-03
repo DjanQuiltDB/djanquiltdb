@@ -126,6 +126,20 @@ class SessionStoreShardRoutingTestCase(ShardingTestCase):
 
         self.assertIsNone(store.session_key)
 
+    def test_delete_removes_the_session_from_the_shard_of_its_selector(self):
+        """
+        Case: Save a session, and delete it with a store that knows only its key, as logout() does.
+        Expected: The session is gone from the shard of the organization.
+        """
+        store = SessionStore(shard_selector=self.org.id)
+        store['test_key'] = 'test_value'
+        store.save()
+
+        SessionStore(session_key=store.session_key).delete()
+
+        with use_shard(self.shard):
+            self.assertFalse(QuiltSession.objects.filter(session_key=store.session_key).exists())
+
     def test_delete_of_a_session_whose_mapping_is_gone_does_nothing(self):
         """
         Case: Delete a session whose shard selector the mapping table no longer has, as logout() does.
