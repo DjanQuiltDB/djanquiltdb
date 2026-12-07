@@ -5,8 +5,9 @@ Align Shards With Template
 Introduction
 ============
 This command makes existing shards match the template schema of their node, the same way that cloning the template
-sets up a new shard. Run it once after upgrading to 4.1.0 or later. A shard that was cloned with an earlier version can
-differ from its template in these ways:
+sets up a new shard. Run it once after upgrading to 4.1.0 or later, and again after upgrading to 4.7.1 or later if a
+shard was cloned with a version before 4.0.0. A shard that was cloned with an earlier version can differ from its
+template in these ways:
 
 * a serial sequence is not owned by its column. ``pg_get_serial_sequence()`` then does not find it, Django's migrations
   skip it when they change the column (for example from ``AutoField`` to ``BigAutoField``), and dropping the table does
@@ -15,6 +16,11 @@ differ from its template in these ways:
   is logged while the template's is unlogged;
 * a primary key or identity sequence is named after its table instead of having the template's name. This happens when
   a table is renamed;
+* an index, unique constraint or exclusion constraint is named after its table and columns, such as
+  ``shop_order_customer_id_idx`` or ``shop_order_customer_id_number_key``, instead of having the template's name. This
+  is the case for shards cloned before 4.0.0. A migration that later drops or renames such an object by the template's
+  name then misses it on the shard. Each one is paired with the template's object of the same table that has the same
+  definition, so an object that a migration missed, and that the template no longer has, keeps its name;
 * a serial column still takes its values from the template's sequence, which is the case for shards cloned before
   4.0.1. Every insert on the shard then advances the template's sequence, and the shard's own sequence is not used.
 
@@ -55,12 +61,12 @@ wraps the statements, and ``pre_align`` and ``post_align`` run before and after 
 :ref:`command_hooks`.
 
 A rename can clash with a name that is already in use. A shard can have a relation with the name that the template
-gives to one of the shard's primary keys or identity sequences, such as a sequence left behind by a table that was
-dropped before that name was used. A table can also have another constraint with the name that the template gives to
-its primary key. Without ``--skip-name-clashes``, a clash stops the command before the shard is changed, with an error
-that lists the clash and the shards that were not aligned. A statement that fails, for example because a shard's
-sequence is already past the template's bound, rolls back that shard's alignment and stops the command in the same way.
-The shards aligned before it stay aligned.
+gives to one of the shard's primary keys, identity sequences, indexes or constraints, such as a sequence left behind by
+a table that was dropped before that name was used. A table can also have another constraint with the name that the
+template gives to its primary key, unique constraint or exclusion constraint. Without ``--skip-name-clashes``, a clash
+stops the command before the shard is changed, with an error that lists the clash and the shards that were not aligned.
+A statement that fails, for example because a shard's sequence is already past the template's bound, rolls back that
+shard's alignment and stops the command in the same way. The shards aligned before it stay aligned.
 
 Options
 -------

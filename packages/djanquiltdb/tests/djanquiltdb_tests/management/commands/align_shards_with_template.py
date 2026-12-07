@@ -496,6 +496,301 @@ class AlignShardsWithTemplateTestCase(ShardingTransactionTestCase):
         self.assertIn('    el_chapo.gizmo_id_seq already exists, so gizmo_id_seq1 cannot be renamed to it\n', output)
         self.assertEqual(self._aligned_properties('el_chapo'), properties_before)
 
+    @staticmethod
+    def _create_gizmo_order(schema_name, extra_statements=()):
+        """
+        Create a table gizmo_order with two unique constraints, an exclusion constraint, two plain indexes and a partial
+        unique index, each with a name that PostgreSQL would not choose for it. Every extra statement is formatted with
+        the schema name and run after them.
+        """
+        cursor = connection.cursor()
+        cursor.execute(
+            'CREATE TABLE {}.gizmo_order ('
+            ' id integer PRIMARY KEY, customer integer, number integer, deleted boolean, period int4range,'
+            ' CONSTRAINT gizmo_order_customer_number_8a1f_uniq UNIQUE (customer, number),'
+            ' CONSTRAINT gizmo_order_id_number_2d7c_uniq UNIQUE (id, number),'
+            ' CONSTRAINT gizmo_order_period_3b2c_excl EXCLUDE USING gist (period WITH &&))'.format(schema_name)
+        )
+        cursor.execute('CREATE INDEX gizmo_order_customer_9c4e ON {}.gizmo_order (customer)'.format(schema_name))
+        cursor.execute('CREATE INDEX gizmo_order_number_5e1f ON {}.gizmo_order (number)'.format(schema_name))
+        cursor.execute(
+            'CREATE UNIQUE INDEX unique_active_order_number ON {}.gizmo_order (number) WHERE NOT deleted'.format(
+                schema_name
+            )
+        )
+        for statement in extra_statements:
+            cursor.execute(statement.format(schema_name))
+
+    def _set_up_gizmo_order(self, extra_statements=()):
+        """
+        Give the template the table gizmo_order of _create_gizmo_order, with the extra statements. el_chapo gets a copy
+        made the way clone_schema made one before 4.0.0, with CREATE TABLE ... (LIKE ... INCLUDING ALL), so its
+        indexes and constraints are named by PostgreSQL's rules. pablo_escobar gets the table the way the template got
+        it.
+        """
+        self._create_gizmo_order('template', extra_statements)
+        cursor = connection.cursor()
+        cursor.execute('CREATE TABLE el_chapo.gizmo_order (LIKE template.gizmo_order INCLUDING ALL)')
+        self._create_gizmo_order('pablo_escobar', extra_statements)
+
+    @staticmethod
+    def _gizmo_order_names(schema_name):
+        """
+        Return the names of the indexes of gizmo_order in the schema, and the names of its primary key, unique
+        constraints and exclusion constraints, each sorted.
+        """
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT indexname::text FROM pg_catalog.pg_indexes WHERE schemaname = %s AND tablename = 'gizmo_order'"
+            ' ORDER BY 1',
+            [schema_name],
+        )
+        index_names = [row[0] for row in cursor.fetchall()]
+        cursor.execute(
+            """
+            SELECT con.conname::text FROM pg_catalog.pg_constraint con
+              JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
+              JOIN pg_catalog.pg_namespace nsp ON nsp.oid = cls.relnamespace
+              WHERE nsp.nspname = %s AND cls.relname = 'gizmo_order' AND con.contype IN ('p', 'u', 'x')
+              ORDER BY 1
+            """,
+            [schema_name],
+        )
+        return {'indexes': index_names, 'constraints': [row[0] for row in cursor.fetchall()]}
+
+    def test_gives_indexes_and_constraints_the_templates_names(self):
+        """
+        Case: el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0, so its indexes, unique
+              constraints and exclusion constraint are named after the table and their columns.
+        Expected: After the command, they have the names they have on the template, and pablo_escobar, whose
+                  gizmo_order matches the template, keeps its names.
+        """
+        self._set_up_gizmo_order()
+        self.assertEqual(
+            self._gizmo_order_names('el_chapo'),
+            {
+                'indexes': [
+                    'gizmo_order_customer_idx',
+                    'gizmo_order_customer_number_key',
+                    'gizmo_order_id_number_key',
+                    'gizmo_order_number_idx',
+                    'gizmo_order_number_idx1',
+                    'gizmo_order_period_excl',
+                    'gizmo_order_pkey',
+                ],
+                'constraints': [
+                    'gizmo_order_customer_number_key',
+                    'gizmo_order_id_number_key',
+                    'gizmo_order_period_excl',
+                    'gizmo_order_pkey',
+                ],
+            },
+        )
+
+        self.call_command()
+
+        template_names = self._gizmo_order_names('template')
+        self.assertEqual(
+            template_names,
+            {
+                'indexes': [
+                    'gizmo_order_customer_9c4e',
+                    'gizmo_order_customer_number_8a1f_uniq',
+                    'gizmo_order_id_number_2d7c_uniq',
+                    'gizmo_order_number_5e1f',
+                    'gizmo_order_period_3b2c_excl',
+                    'gizmo_order_pkey',
+                    'unique_active_order_number',
+                ],
+                'constraints': [
+                    'gizmo_order_customer_number_8a1f_uniq',
+                    'gizmo_order_id_number_2d7c_uniq',
+                    'gizmo_order_period_3b2c_excl',
+                    'gizmo_order_pkey',
+                ],
+            },
+        )
+        for schema_name in ('el_chapo', 'pablo_escobar'):
+            with self.subTest(schema=schema_name):
+                self.assertEqual(self._gizmo_order_names(schema_name), template_names)
+
+    def test_prints_the_renames_of_indexes_and_constraints(self):
+        """
+        Case: el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0, and the command runs with
+              --dry-run.
+        Expected: The output renames a unique constraint with ALTER TABLE ... RENAME CONSTRAINT and a plain index with
+                  ALTER INDEX ... RENAME TO, each to its template's name, and el_chapo is unchanged.
+        """
+        self._set_up_gizmo_order()
+        names_before = self._gizmo_order_names('el_chapo')
+
+        output = self.call_command(dry_run=True)
+
+        self.assertRegex(
+            output,
+            r'    ALTER TABLE el_chapo\.gizmo_order RENAME CONSTRAINT clone_placeholder_\d+'
+            r' TO gizmo_order_customer_number_8a1f_uniq;\n',
+        )
+        self.assertRegex(
+            output, r'    ALTER INDEX el_chapo\.clone_placeholder_\d+ RENAME TO unique_active_order_number;\n'
+        )
+        self.assertEqual(self._gizmo_order_names('el_chapo'), names_before)
+
+    def test_a_second_run_finds_no_index_or_constraint_to_rename(self):
+        """
+        Case: The command gave el_chapo's indexes and constraints the template's names, and then runs again.
+        Expected: The second run reports that every shard matches the template.
+        """
+        self._set_up_gizmo_order()
+        self.call_command()
+
+        output = self.call_command(database='default')
+
+        self.assertEqual(
+            output, 'default|el_chapo matches the template.\ndefault|pablo_escobar matches the template.\n'
+        )
+
+    def test_keeps_the_name_of_an_index_that_a_migration_missed(self):
+        """
+        Case: el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0. Then a migration dropped
+              the partial unique index by its template name and created it again under that name, so el_chapo kept
+              its copy under PostgreSQL's name next to the new index.
+        Expected: After the command, el_chapo's other indexes have the template's names, and the copy that the
+                  migration missed keeps its name.
+        """
+        self._set_up_gizmo_order()
+        cursor = connection.cursor()
+        for schema_name in ('template', 'el_chapo', 'pablo_escobar'):
+            cursor.execute('DROP INDEX IF EXISTS {}.unique_active_order_number'.format(schema_name))
+            cursor.execute(
+                'CREATE UNIQUE INDEX unique_active_order_number ON {}.gizmo_order (number) WHERE NOT deleted'.format(
+                    schema_name
+                )
+            )
+
+        self.call_command()
+
+        self.assertEqual(
+            self._gizmo_order_names('el_chapo')['indexes'],
+            sorted([*self._gizmo_order_names('template')['indexes'], 'gizmo_order_number_idx1']),
+        )
+
+    def test_pairs_indexes_with_the_same_definition_in_the_order_of_their_names(self):
+        """
+        Case: The template's gizmo_order has a second index on customer with the same definition as the first, and
+              el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0, so it has them as
+              gizmo_order_customer_idx and gizmo_order_customer_idx1.
+        Expected: After the command, el_chapo has the template's names for both.
+        """
+        self._set_up_gizmo_order(
+            extra_statements=['CREATE INDEX gizmo_order_customer_0b3a ON {}.gizmo_order (customer)']
+        )
+
+        self.call_command()
+
+        self.assertEqual(self._gizmo_order_names('el_chapo'), self._gizmo_order_names('template'))
+
+    def test_pairs_a_unique_index_only_with_a_unique_index(self):
+        """
+        Case: The template's gizmo_order has a unique index on number, named a_number_unique so that its name comes
+              before the name of the plain index on number, and el_chapo's gizmo_order was copied the way clone_schema
+              copied it before 4.0.0, so it has both under PostgreSQL's names.
+        Expected: After the command, each index of el_chapo has the name of the template's index with the same
+                  definition: the unique index is a_number_unique, and the plain index is gizmo_order_number_5e1f.
+        """
+        self._set_up_gizmo_order(extra_statements=['CREATE UNIQUE INDEX a_number_unique ON {}.gizmo_order (number)'])
+
+        self.call_command()
+
+        self.assertEqual(self._gizmo_order_definitions('el_chapo'), self._gizmo_order_definitions('template'))
+
+    @staticmethod
+    def _gizmo_order_definitions(schema_name):
+        """
+        Return the name and the definition of each index of gizmo_order in the schema, sorted by name, with the name of
+        the schema taken out of the definitions.
+        """
+        cursor = connection.cursor()
+        cursor.execute(
+            'SELECT indexname::text, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = %s AND tablename = %s'
+            ' ORDER BY 1',
+            [schema_name, 'gizmo_order'],
+        )
+        return [(name, definition.replace(schema_name + '.', '')) for name, definition in cursor.fetchall()]
+
+    def test_swaps_names_that_two_objects_have_the_wrong_way_round(self):
+        """
+        Case: On pablo_escobar, the two unique constraints of gizmo_order have each other's names, and so do two of
+              its plain indexes.
+        Expected: After the command, each has the name of the template's object with the same definition, without a
+                  clash.
+        """
+        self._set_up_gizmo_order()
+        cursor = connection.cursor()
+        for statement in (
+            'ALTER TABLE pablo_escobar.gizmo_order RENAME CONSTRAINT gizmo_order_customer_number_8a1f_uniq TO swap',
+            'ALTER TABLE pablo_escobar.gizmo_order RENAME CONSTRAINT gizmo_order_id_number_2d7c_uniq'
+            ' TO gizmo_order_customer_number_8a1f_uniq',
+            'ALTER TABLE pablo_escobar.gizmo_order RENAME CONSTRAINT swap TO gizmo_order_id_number_2d7c_uniq',
+            'ALTER INDEX pablo_escobar.gizmo_order_customer_9c4e RENAME TO swap',
+            'ALTER INDEX pablo_escobar.gizmo_order_number_5e1f RENAME TO gizmo_order_customer_9c4e',
+            'ALTER INDEX pablo_escobar.swap RENAME TO gizmo_order_number_5e1f',
+        ):
+            cursor.execute(statement)
+
+        self.call_command(schema_name='pablo_escobar')
+
+        cursor.execute(
+            'SELECT indexname::text, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = %s AND tablename = %s'
+            ' ORDER BY 1',
+            ['pablo_escobar', 'gizmo_order'],
+        )
+        shard_definitions = [(name, definition.replace('pablo_escobar.', '')) for name, definition in cursor.fetchall()]
+        cursor.execute(
+            'SELECT indexname::text, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = %s AND tablename = %s'
+            ' ORDER BY 1',
+            ['template', 'gizmo_order'],
+        )
+        template_definitions = [(name, definition.replace('template.', '')) for name, definition in cursor.fetchall()]
+        self.assertEqual(shard_definitions, template_definitions)
+
+    def test_refuses_to_rename_a_unique_constraint_to_the_name_of_a_check_constraint(self):
+        """
+        Case: el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0, and has a CHECK constraint
+              with the name that the template gives one of its unique constraints.
+        Expected: A CommandError that lists the name already in use, and el_chapo is unchanged.
+        """
+        self._set_up_gizmo_order()
+        connection.cursor().execute(
+            'ALTER TABLE el_chapo.gizmo_order ADD CONSTRAINT gizmo_order_customer_number_8a1f_uniq CHECK (id > 0)'
+        )
+        names_before = self._gizmo_order_names('el_chapo')
+
+        with self.assertRaisesMessage(
+            CommandError,
+            'el_chapo.gizmo_order_customer_number_8a1f_uniq already exists, so gizmo_order_customer_number_key cannot be'
+            ' renamed to it',
+        ):
+            self.call_command()
+
+        self.assertEqual(self._gizmo_order_names('el_chapo'), names_before)
+
+    def test_renames_an_index_to_the_name_of_a_check_constraint(self):
+        """
+        Case: el_chapo's gizmo_order was copied the way clone_schema copied it before 4.0.0, and has a CHECK constraint
+              with the name that the template gives one of its plain indexes. An index that backs no constraint can
+              have the name of a constraint.
+        Expected: After the command, the index has the template's name.
+        """
+        self._set_up_gizmo_order()
+        connection.cursor().execute(
+            'ALTER TABLE el_chapo.gizmo_order ADD CONSTRAINT gizmo_order_customer_9c4e CHECK (id > 0)'
+        )
+
+        self.call_command()
+
+        self.assertEqual(self._gizmo_order_names('el_chapo'), self._gizmo_order_names('template'))
+
     def test_leaves_a_serial_column_that_owns_the_sequence_its_default_uses(self):
         """
         Case: On el_chapo, a sequence that no column owns has the name of the template's serial sequence
