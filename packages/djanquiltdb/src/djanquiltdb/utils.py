@@ -643,18 +643,21 @@ class use_shard(object):
 
         from djanquiltdb.router import set_active_connection  # Prevent cyclic imports
 
-        if self._holds_its_own_locks:
-            if self._its_locks_are_counted:
-                self.remove_its_session_locks_from_counts()
+        # The active connection is kept per thread, and nothing resets it between requests, so the old connection is
+        # made active again also when releasing the locks raises.
+        try:
+            if self._holds_its_own_locks:
+                if self._its_locks_are_counted:
+                    self.remove_its_session_locks_from_counts()
 
-            self.release_lock()
+                self.release_lock()
+        finally:
+            self._holds_its_own_locks = False
 
-        self._holds_its_own_locks = False
+            # Set the active connection to the old connection
+            set_active_connection(self._old_connection)
 
-        # Set the active connection to the old connection
-        set_active_connection(self._old_connection)
-
-        self._enabled = False  # Make sure we cannot call disable multiple times
+            self._enabled = False  # Make sure we cannot call disable multiple times
 
 
 def public_schema_alias_for_reading(model):

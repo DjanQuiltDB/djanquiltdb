@@ -863,6 +863,25 @@ class UseShardTestCase(ShardingTestCase):
 
         self.assertFalse(mock_release_lock.called)
 
+    def test_disable_makes_the_old_connection_active_when_releasing_the_locks_raises(self):
+        """
+        Case: Enter use_shard, and leave it while releasing its locks raises OperationalError, as it does when the node
+              dropped the connection.
+        Expected: The OperationalError, and the connection that was active before use_shard was entered is active
+                  again, so that the next code on this thread does not run in the shard. The use_shard is not entered
+                  anymore.
+        """
+        old_connection = get_active_connection()
+        env = use_shard(self.shard)
+        env.enable()
+
+        with mock.patch.object(env, 'release_lock', side_effect=OperationalError('The node is down')):
+            with self.assertRaisesMessage(OperationalError, 'The node is down'):
+                env.disable()
+
+        self.assertEqual(get_active_connection(), old_connection)
+        self.assertFalse(env._enabled)
+
     def test_multiple_disable(self):
         """
         Case: Try to disable a use shard context manager twice.
