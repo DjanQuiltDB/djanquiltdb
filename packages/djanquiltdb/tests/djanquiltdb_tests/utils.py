@@ -3560,6 +3560,20 @@ class TransactionForNodesTestCase(OverrideMirroredRoutingMixin, ShardingTransact
         self.assertCountEqual(enter_connections, ['sina', 'rose', 'maria'])
         self.assertCountEqual(exit_connections, ['sina', 'rose', 'maria'])
 
+    def test_a_node_that_fails_to_enter_leaves_the_nodes_before_it_outside_an_atomic_block(self):
+        """
+        Case: Inside an atomic block on the other node, enter transaction_for_nodes() for the default node and the other
+              node. It is durable, so entering it on the other node raises RuntimeError.
+        Expected: The RuntimeError, and the default node, which transaction_for_nodes() entered first, is not in an
+                  atomic block afterwards.
+        """
+        with transaction.atomic(using='other'):
+            with self.assertRaisesMessage(RuntimeError, 'A durable atomic block cannot be nested'):
+                with transaction_for_nodes(nodes=['default', 'other']):
+                    pass
+
+            self.assertFalse(connections['default'].in_atomic_block)
+
     def test_with_failure_during_write(self):
         """
         Case: Use @transaction_for_nodes and fail when writing.

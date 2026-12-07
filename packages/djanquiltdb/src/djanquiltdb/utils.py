@@ -1406,14 +1406,26 @@ class transaction_for_nodes(Atomic):
         self.lock_models = lock_models
 
     def __enter__(self):
-        for database in self.databases:
-            self.using = database
-            super().__enter__()  # will grab the connection corresponding to the database set in self.using
+        entered_databases = []
 
-            for model, mode in self.lock_models:
-                connection = connections[self.using]
-                cursor = connection.cursor()
-                cursor.execute('LOCK TABLE "{}" IN {} MODE'.format(model._meta.db_table, mode))
+        try:
+            for database in self.databases:
+                self.using = database
+                super().__enter__()  # will grab the connection corresponding to the database set in self.using
+                entered_databases.append(database)
+
+                for model, mode in self.lock_models:
+                    connection = connections[self.using]
+                    cursor = connection.cursor()
+                    cursor.execute('LOCK TABLE "{}" IN {} MODE'.format(model._meta.db_table, mode))
+        except BaseException as error:
+            # Leave each node that was entered, and pass the error on, so that the node rolls back and does not stay
+            # inside an atomic block. The error is raised, also when leaving a node raises another one.
+            for database in reversed(entered_databases):
+                self.using = database
+                with contextlib.suppress(Exception):
+                    super().__exit__(type(error), error, error.__traceback__)
+            raise
 
     def __exit__(self, exc_type, exc_value, traceback):
         # Exit every node even when one of them fails: otherwise a commit that raises on the first node
