@@ -84,6 +84,47 @@ the transaction, so that the transaction is on the connection of the shard::
 A transaction that is opened before ``use_shard()`` is on the connection that was active then.
 
 
+Nesting
+-------
+
+``transaction.atomic()`` nests as Django's does: a block inside another one makes a savepoint, and when the inner block
+rolls back, it rolls back to that savepoint. On a shard of another node than the primary node, the inner block makes a
+savepoint on the primary node and on the node of the shard, and rolling it back rolls back both::
+
+    with use_shard_for('acme'), transaction.atomic():
+        invoice = Invoice.objects.create(...)
+
+        try:
+            with transaction.atomic():
+                InvoiceNumber.objects.create(...)
+                raise ValueError()
+        except ValueError:
+            pass
+
+        # The invoice is still there, and the invoice number is rolled back on the primary node.
+
+The inner block makes a savepoint on both nodes when the outer block was opened inside the shard. A block that is
+opened before ``use_shard()`` is on the primary node only, so an inner block inside a shard of another node is the
+outermost block on the node of the shard. It makes a savepoint on the primary node, but it opens a transaction on the
+node of the shard, and commits it when it exits. When the outer block rolls back later, it rolls back the primary node
+only, and what the inner block wrote in the shard stays::
+
+    with transaction.atomic():
+        with use_shard_for('acme'), transaction.atomic():
+            Invoice.objects.create(...)  # Committed when the inner block exits.
+
+        raise ValueError()  # Rolls back the primary node only.
+
+To make the writes in the shard roll back with the outer block, enter the shard before you open the outer block.
+
+A ``use_shard_for()`` inside a transaction keeps the lock of its mapping value until the transaction ends, also after it
+is left, and a move command of that mapping value waits until then. :ref:`mapping_model_locks` describes what to avoid
+in such a transaction.
+
+``atomic(durable=True)``, ``transaction_for_nodes()`` and ``transaction_for_every_node()`` raise ``RuntimeError`` inside
+another atomic block.
+
+
 Transactions on several nodes
 -----------------------------
 

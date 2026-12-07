@@ -3554,7 +3554,7 @@ class TransactionForNodesTestCase(OverrideMirroredRoutingMixin, ShardingTransact
         with transaction_for_nodes(nodes=['sina', 'rose', 'maria']):
             pass
 
-        self.assertFalse(mock_init.called)
+        mock_init.assert_called_once_with(using=None, savepoint=True, durable=True)
         self.assertEqual(mock_enter.call_count, 3)
         self.assertEqual(mock_exit.call_count, 3)
         self.assertCountEqual(enter_connections, ['sina', 'rose', 'maria'])

@@ -53,4 +53,6 @@ def atomic(using=None, savepoint=True, durable=False):
 
     # So we are not on the primary connection.
     # Start a transaction on both the primary and our current connection
-    return transaction_for_nodes(nodes=[primary_connection_name, current_connection])
+    return transaction_for_nodes(
+        nodes=[primary_connection_name, current_connection], savepoint=savepoint, durable=durable
+    )

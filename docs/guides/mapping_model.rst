@@ -137,6 +137,8 @@ The queryset
 * ``active()``: the rows that are active, and whose shard is active.
 
 
+.. _mapping_model_locks:
+
 Locks and the move commands
 ---------------------------
 

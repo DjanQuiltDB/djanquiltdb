@@ -1400,11 +1400,10 @@ class transaction_for_nodes(Atomic):
     """
 
     def __init__(self, nodes, savepoint=True, lock_models=(), durable=True):
-        # we don't support the 'using' argument of transaction.Atomic
+        # __enter__ and __exit__ set self.using to each of the nodes in turn, so Atomic gets no 'using' of its own.
+        super().__init__(using=None, savepoint=savepoint, durable=durable)
         self.databases = nodes
-        self.savepoint = savepoint
         self.lock_models = lock_models
-        self.durable = durable
 
     def __enter__(self):
         for database in self.databases:
