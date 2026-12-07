@@ -9,7 +9,7 @@ from functools import cache, wraps
 
 from django.apps import apps
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
+from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
 from django.core.management import call_command
 from django.core.signals import setting_changed
 from django.db import DatabaseError, ProgrammingError, connections, router
@@ -84,15 +84,25 @@ def stored_mapping_value(mapping_value):
     """
     Returns the value that the mapping field stores for ``mapping_value``. When the mapping field is a foreign key, the
     mapping value can be a model instance. The stored value is then the primary key of the instance, or the field that
-    ``to_field`` names. Any other mapping value is returned as it is.
+    ``to_field`` names. Any other mapping value is converted with ``to_python()`` of the mapping field, so that another
+    spelling of the same value, such as ``'007'`` for 7 or a UUID in upper case, gives the same stored value. A mapping
+    value that the mapping field cannot convert, and any mapping value in a project without a mapping model, is
+    returned as it is.
     """
     from django.db.models import Model
 
-    if not isinstance(mapping_value, Model):
-        return mapping_value
-
     mapping_model = get_mapping_class()
     mapping_field = mapping_model and mapping_model._meta.get_field(mapping_model.mapping_field)
+
+    if not isinstance(mapping_value, Model):
+        if not mapping_field:
+            return mapping_value
+
+        try:
+            return mapping_field.to_python(mapping_value)
+        except ValidationError:
+            return mapping_value
+
     stored_field = mapping_field.target_field if mapping_field and mapping_field.is_relation else None
 
     return getattr(mapping_value, stored_field.attname) if stored_field else mapping_value.pk

@@ -146,8 +146,9 @@ Locks and the move commands
 where the mapping table is read (the primary node unless :ref:`route_to_primary_db <route_to_primary_db>` is set to
 False), and the lock of the shard, on the node of the shard, as ``use_shard()`` takes it. The name of the lock of a
 mapping value has the value that the mapping field stores, so a model instance and its stored value take the same
-lock. The move commands take the exclusive lock of a mapping value on every node, so every node has to be reachable
-while they run.
+lock, and so do two spellings of the same value, such as ``'007'`` and 7 for an integer field, or a UUID in upper case
+and in lower case. The move commands take the exclusive lock of a mapping value on every node, so every node has to be
+reachable while they run.
 
 ``use_shard_for()`` takes the lock of the mapping value first, and then reads the row of its value, once. The move
 commands take the exclusive locks of what they change, so they wait for the ``use_shard_for()`` contexts that are

@@ -3,6 +3,7 @@ import inspect
 import re
 import threading
 import time
+import uuid
 from unittest import mock
 
 from asgiref.sync import sync_to_async
@@ -68,6 +69,7 @@ from djanquiltdb.utils import (
     get_shard_for,
     get_sharding_mode,
     get_template_name,
+    mapping_lock_key,
     migrate_schema,
     move_model_to_schema,
     relation_with_a_model_on_a_single_node_is_allowed,
@@ -230,12 +232,55 @@ class ShardLockKeyTestCase(SimpleTestCase):
 class StoredMappingValueTestCase(SimpleTestCase):
     def test_a_value_that_is_not_a_model_instance(self):
         """
-        Case: Call stored_mapping_value() with the mapping values 7, 0 and 'north'.
-        Expected: Each value as it is.
+        Case: Call stored_mapping_value() with the mapping values 7, 0 and 'north', while the mapping field
+              organization_id of OrganizationShard is an integer field.
+        Expected: 7 and 0 as they are, and 'north' as it is too, because the integer field cannot convert it.
         """
         for mapping_value in (7, 0, 'north'):
             with self.subTest(mapping_value=mapping_value):
                 self.assertEqual(stored_mapping_value(mapping_value), mapping_value)
+
+    def test_another_spelling_of_an_integer(self):
+        """
+        Case: Call stored_mapping_value() with the mapping value '007', while the mapping field organization_id of
+              OrganizationShard is an integer field.
+        Expected: 7, the value that the mapping field stores, so that mapping_lock_key() gives the key that the move
+                  commands lock for the mapping value 7.
+        """
+        self.assertEqual(stored_mapping_value('007'), 7)
+        self.assertEqual(mapping_lock_key('007'), mapping_lock_key(7))
+
+    @isolate_apps('djanquiltdb')
+    def test_a_uuid_in_upper_case(self):
+        """
+        Case: Call stored_mapping_value() with a UUID in upper case, as a URL can have it, while the mapping field of
+              the mapping model is a UUID field.
+        Expected: The UUID, so that mapping_lock_key() gives the key that the move commands lock for the UUID that the
+                  mapping table stores, which is in lower case.
+        """
+
+        class TenantShard(models.Model):
+            shard = models.ForeignKey(Shard, on_delete=models.CASCADE, related_name='+')
+            tenant_uuid = models.UUIDField()
+
+            mapping_field = 'tenant_uuid'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        tenant_uuid = uuid.UUID('550e8400-e29b-41d4-a716-446655440000')
+
+        with mock.patch('djanquiltdb.utils.get_mapping_class', return_value=TenantShard):
+            self.assertEqual(stored_mapping_value(str(tenant_uuid).upper()), tenant_uuid)
+            self.assertEqual(mapping_lock_key(str(tenant_uuid).upper()), 'mapping_550e8400-e29b-41d4-a716-446655440000')
+
+    @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard'})
+    def test_a_value_without_a_mapping_model(self):
+        """
+        Case: Call stored_mapping_value() with the mapping value '007' in a project without a mapping model.
+        Expected: '007' as it is, because there is no mapping field to convert it with.
+        """
+        self.assertEqual(stored_mapping_value('007'), '007')
 
     def test_a_model_instance_for_a_mapping_field_that_is_not_a_foreign_key(self):
         """
