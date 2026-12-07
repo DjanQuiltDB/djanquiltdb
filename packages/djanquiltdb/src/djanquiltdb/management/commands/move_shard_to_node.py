@@ -610,24 +610,21 @@ class Command(BaseCommand):
 
     def post_execution(self, succeeded):
         """
-        Runs after the move, whether the move succeeds or fails. Restores the state of each mapping object and of the
-        source shard, releases the exclusive advisory locks that pre_execution takes, and sets the node of the source
-        shard to the target node when the move succeeds.
+        Runs after the move, whether the move succeeds or fails. Restores the state of the source shard and sets its
+        node to the target node when the move succeeds, then restores the state of each mapping object, and only then
+        releases the exclusive advisory locks that pre_execution takes. When a release raises, this method goes on with
+        the other releases and raises the first error afterwards, so that a node that cannot be reached leaves no
+        mapping object in maintenance.
+
+        A use_shard_for() that waits for the lock of a mapping value tries to take the lock of the shard without waiting
+        once it holds the lock of the mapping value. When the move failed, the shard stays on the node where this
+        command holds the lock of the shard, so this method releases that lock before the locks of the mapping values.
+        When the move succeeded, use_shard_for() tries to take the lock of the shard on the target node, where this
+        command holds no lock.
         """
         source_connection = connections[self.source_shard.node_name]
+        shard_key = shard_lock_key(self.source_shard.id)
         mapping_model = get_mapping_class()
-
-        if mapping_model:
-            # old_source_states has the id and the old state of each mapping object that pre_execution puts in
-            # maintenance.
-            for root_object_id, state in self.old_source_states.items():
-                mapping_object = mapping_model.objects.get(id=root_object_id)
-                mapping_object.state = state
-                mapping_object.save(update_fields=['state'])
-
-                # Release the exclusive advisory lock
-                mapping_value = mapping_object.serializable_value(mapping_model.mapping_field)
-                release_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
 
         # Restore the state of the source shard, and set the node of the shard to the target node when the move
         # succeeds. pre_execution records the old state of the source shard just before it puts the shard in
@@ -639,9 +636,42 @@ class Command(BaseCommand):
                 self.source_shard.node_name = self.target_node
             self.source_shard.save(update_fields=['state', 'node_name'])
 
-        # Release the lock of the source shard only after the shard is saved: a use_shard that waits for the lock reads
-        # the shard again once it holds the lock, and must read the shard where it is after the move.
-        source_connection.release_advisory_lock(key=shard_lock_key(self.source_shard.id), shared=False)
+        mapping_values = []
+
+        if mapping_model:
+            # old_source_states has the id and the old state of each mapping object that pre_execution puts in
+            # maintenance.
+            for root_object_id, state in self.old_source_states.items():
+                mapping_object = mapping_model.objects.get(id=root_object_id)
+                mapping_object.state = state
+                mapping_object.save(update_fields=['state'])
+                mapping_values.append(mapping_object.serializable_value(mapping_model.mapping_field))
+
+        # Release the locks only after the shard and the mapping objects are saved: a use_shard_for that waits for the
+        # lock of a mapping value, and a use_shard that waits for the lock of the shard, read the shard once they hold
+        # the lock, and must read the shard where it is after the move.
+        lock_releases = [
+            functools.partial(release_exclusive_lock_of_mapping_value_on_every_node, mapping_value)
+            for mapping_value in mapping_values
+        ]
+        shard_lock_release = functools.partial(source_connection.release_advisory_lock, key=shard_key, shared=False)
+
+        if succeeded:
+            lock_releases.append(shard_lock_release)
+        else:
+            lock_releases.insert(0, shard_lock_release)
+
+        first_error = None
+
+        for release_locks in lock_releases:
+            try:
+                release_locks()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+
+        if first_error is not None:
+            raise first_error
 
     @staticmethod
     def copy_data_stream(cursor, sql, file_obj):

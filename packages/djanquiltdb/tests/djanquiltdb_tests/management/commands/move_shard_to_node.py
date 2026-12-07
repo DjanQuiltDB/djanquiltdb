@@ -478,6 +478,75 @@ class MoveShardToNodeTransactionTestCase(OverrideMirroredRoutingMixin, ShardingT
         self.assertTrue(took_the_lock_of_the_mapping)
         self.assertFalse(command_thread.is_alive())
 
+    def test_a_use_shard_for_that_waits_for_a_move_enters_the_shard_on_its_target_node(self):
+        """
+        Case: Run pre_execution, let a thread enter use_shard_for with the mapping value of a mapping object of the
+              source shard, which waits for the lock of the mapping value, and run post_execution for a successful move
+              to the node 'other'.
+        Expected: The thread enters the shard on the node 'other', because post_execution saves the moved shard before
+                  it releases the lock of the mapping value.
+        """
+        entered_shards = self.enter_use_shard_for_while_move_ends(succeeded=True)
+
+        self.assertEqual(entered_shards, [('other', 'test_source')])
+
+    def test_a_use_shard_for_that_waits_for_a_failed_move_enters_the_shard_on_its_source_node(self):
+        """
+        Case: Run pre_execution, let a thread enter use_shard_for with the mapping value of a mapping object of the
+              source shard, which waits for the lock of the mapping value, and run post_execution for a move to the
+              node 'other' that failed.
+        Expected: The thread enters the shard on the node 'default', because post_execution releases the lock of the
+                  shard before the lock of the mapping value when the move failed, so use_shard_for gets the lock of the
+                  shard without waiting.
+        """
+        entered_shards = self.enter_use_shard_for_while_move_ends(succeeded=False)
+
+        self.assertEqual(entered_shards, [('default', 'test_source')])
+
+    def enter_use_shard_for_while_move_ends(self, *, succeeded):
+        """
+        Runs pre_execution for a move of the source shard to the node 'other', lets a thread enter use_shard_for with
+        the mapping value of a mapping object of the source shard, which waits for the lock of the mapping value, and
+        runs post_execution with ``succeeded``. Returns a list with the node and the schema of the shard that the
+        thread entered, or with the exception that entering raised.
+        """
+        entered_shards = []
+
+        def enter_shard_of_mapping_value():
+            try:
+                with use_shard_for(self.organization_1.id) as context:
+                    entered_shards.append((context.options.node_name, context.options.schema_name))
+            except Exception as exception:
+                entered_shards.append(exception)
+            finally:
+                connections.close_all()
+
+        self.command.source_shard = self.source_shard
+        self.command.target_node = 'other'
+        self.command.old_source_states = {}
+        self.command.pre_execution()
+
+        request_thread = Thread(target=enter_shard_of_mapping_value)
+        request_thread.start()
+
+        # Wait until the request waits for a lock that the command holds.
+        with connections['default'].cursor() as cursor:
+            for _ in range(100):
+                cursor.execute(
+                    'SELECT count(*) FROM pg_locks WHERE locktype = %s AND NOT granted AND database = '
+                    '(SELECT oid FROM pg_database WHERE datname = current_database())',
+                    ['advisory'],
+                )
+                if cursor.fetchone()[0]:
+                    break
+                time.sleep(0.05)
+
+        self.command.post_execution(succeeded=succeeded)
+        request_thread.join(10)
+
+        self.assertFalse(request_thread.is_alive())
+        return entered_shards
+
     def test_sequences_of_auto_created_through_models_after_moving(self):
         """
         Case: Move a shard holding many-to-many rows to another node and add another relation afterward.
@@ -1861,6 +1930,43 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
     @override_settings(
         QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
     )
+    def test_post_execution_saves_the_moved_shard_before_it_releases_the_lock_of_a_mapping_value(self):
+        """
+        Case: Call post_execution after a successful move of a shard in maintenance with a mapping object for the
+              mapping value 4242, and read the row of the shard in the shard registry at the moments that the lock of
+              the mapping value is released on each of the two nodes.
+        Expected: The row has the target node and the old state of the shard already both times, so that a
+                  use_shard_for that waits for the lock of the mapping value reads the shard where it is after the move.
+        """
+        organization_shard = OrganizationShard.objects.create(
+            shard=self.source_shard, organization_id=4242, state=State.MAINTENANCE
+        )
+
+        self.command.old_shard_state = State.ACTIVE
+        self.command.old_source_states = {organization_shard.id: State.ACTIVE}
+        self.source_shard.state = State.MAINTENANCE
+        self.source_shard.save()
+
+        rows_at_release = []
+
+        def read_the_row_of_the_shard(key, shared):
+            if key == 'mapping_4242':
+                rows_at_release.append(Shard.objects.values('node_name', 'state').get(pk=self.source_shard.pk))
+
+        self.command.source_shard = self.source_shard
+        self.command.target_node = 'other'
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=read_the_row_of_the_shard,
+        ):
+            self.command.post_execution(succeeded=True)
+
+        self.assertEqual(rows_at_release, [{'node_name': 'other', 'state': State.ACTIVE}] * 2)
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
     @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock')
     def test_post_execution_with_mapping(self, mock_release_lock):
         """
@@ -1899,6 +2005,154 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
             ]
         )
 
+    def put_three_mapping_objects_in_maintenance(self):
+        """
+        Creates mapping objects in maintenance for the mapping values 4242, 4243 and 4244 of the source shard, records
+        ACTIVE as the old state of each of them and of the shard on the command, and returns the mapping objects.
+        """
+        organization_shards = [
+            OrganizationShard.objects.create(
+                shard=self.source_shard, organization_id=organization_id, state=State.MAINTENANCE
+            )
+            for organization_id in (4242, 4243, 4244)
+        ]
+
+        self.command.old_shard_state = State.ACTIVE
+        self.command.old_source_states = {
+            organization_shard.id: State.ACTIVE for organization_shard in organization_shards
+        }
+        self.source_shard.state = State.MAINTENANCE
+        self.source_shard.save()
+
+        self.command.source_shard = self.source_shard
+        self.command.target_node = 'other'
+
+        return organization_shards
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_restores_every_mapping_object_when_the_first_release_raises(self):
+        """
+        Case: Call post_execution after a successful move of a shard with three mapping objects in maintenance, while
+              the first release of an advisory lock raises DatabaseError.
+        Expected: Each mapping object has its old state, the lock of each of the three mapping values is released on
+                  each of the two nodes and the lock of the shard after them, and the DatabaseError is raised.
+        """
+        organization_shards = self.put_three_mapping_objects_in_maintenance()
+        released_keys = []
+
+        def raise_on_the_first_release(key, shared):
+            released_keys.append(key)
+            if len(released_keys) == 1:
+                raise DatabaseError('The node is unreachable.')
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=raise_on_the_first_release,
+        ):
+            with self.assertRaisesMessage(DatabaseError, 'The node is unreachable.'):
+                self.command.post_execution(succeeded=True)
+
+        for organization_shard in organization_shards:
+            organization_shard.refresh_from_db()
+            self.assertEqual(organization_shard.state, State.ACTIVE)
+
+        self.assertEqual(
+            released_keys,
+            ['mapping_4242'] * 2
+            + ['mapping_4243'] * 2
+            + ['mapping_4244'] * 2
+            + ['shard_{}'.format(self.source_shard.id)],
+        )
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_restores_every_mapping_object_when_the_release_of_the_shard_raises(self):
+        """
+        Case: Call post_execution after a failed move of a shard with three mapping objects in maintenance, while the
+              release of the lock of the shard raises DatabaseError.
+        Expected: Each mapping object has its old state, the lock of the shard is released first and the lock of each
+                  of the three mapping values on each of the two nodes after it, and the DatabaseError is raised.
+        """
+        organization_shards = self.put_three_mapping_objects_in_maintenance()
+        shard_key = 'shard_{}'.format(self.source_shard.id)
+        released_keys = []
+
+        def raise_on_the_release_of_the_shard(key, shared):
+            released_keys.append(key)
+            if key == shard_key:
+                raise DatabaseError('The node is unreachable.')
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=raise_on_the_release_of_the_shard,
+        ):
+            with self.assertRaisesMessage(DatabaseError, 'The node is unreachable.'):
+                self.command.post_execution(succeeded=False)
+
+        for organization_shard in organization_shards:
+            organization_shard.refresh_from_db()
+            self.assertEqual(organization_shard.state, State.ACTIVE)
+
+        self.assertEqual(
+            released_keys,
+            [shard_key] + ['mapping_4242'] * 2 + ['mapping_4243'] * 2 + ['mapping_4244'] * 2,
+        )
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_raises_the_error_of_the_first_release_when_every_release_raises(self):
+        """
+        Case: Call post_execution after a successful move of a shard with three mapping objects in maintenance, while
+              every release of an advisory lock raises a DatabaseError with its own number.
+        Expected: Each of the seven releases is tried, and the DatabaseError of the first release is raised.
+        """
+        self.put_three_mapping_objects_in_maintenance()
+        released_keys = []
+
+        def raise_on_every_release(key, shared):
+            released_keys.append(key)
+            raise DatabaseError('Release {} failed.'.format(len(released_keys)))
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=raise_on_every_release,
+        ):
+            with self.assertRaisesMessage(DatabaseError, 'Release 1 failed.'):
+                self.command.post_execution(succeeded=True)
+
+        self.assertEqual(len(released_keys), 7)
+
+    @override_settings(
+        QUILT_DB={'MAPPING_MODEL': 'example.models.OrganizationShard', 'SHARD_CLASS': 'example.models.Shard'}
+    )
+    def test_post_execution_restores_every_mapping_object_before_it_releases_the_lock_of_a_mapping_value(self):
+        """
+        Case: Call post_execution after a successful move of a shard with three mapping objects in maintenance, and
+              read the states of the three mapping objects at the moment that the first lock of a mapping value is
+              released.
+        Expected: Each of the three mapping objects has its old state already.
+        """
+        self.put_three_mapping_objects_in_maintenance()
+        states_at_first_release = []
+
+        def read_the_states_of_the_mapping_objects(key, shared):
+            if key.startswith('mapping_') and not states_at_first_release:
+                states_at_first_release.extend(
+                    OrganizationShard.objects.order_by('organization_id').values_list('state', flat=True)
+                )
+
+        with mock.patch(
+            'djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock',
+            side_effect=read_the_states_of_the_mapping_objects,
+        ):
+            self.command.post_execution(succeeded=True)
+
+        self.assertEqual(states_at_first_release, [State.ACTIVE] * 3)
+
     @mock.patch('djanquiltdb.management.commands.move_shard_to_node.Command.copy_data', side_effect=DatabaseError)
     @mock.patch('djanquiltdb.management.commands.move_shard_to_node.Command.post_execution')
     def test_post_execution_on_failure(self, mock_post_execution, mock_copy_data):
@@ -1914,6 +2168,21 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
 
         self.assertEqual(mock_copy_data.call_count, 1)
         mock_post_execution.assert_called_once_with(succeeded=False)
+
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.acquire_advisory_lock', side_effect=DatabaseError)
+    def test_handle_when_taking_the_lock_of_the_shard_fails(self, mock_acquire_lock):
+        """
+        Case: Call the handle while taking the exclusive lock of the source shard raises DatabaseError.
+        Expected: DatabaseError is raised, and the shard keeps its state and its node, because pre_execution failed
+                  before it put the shard in maintenance.
+        """
+        with self.assertRaises(DatabaseError):
+            self.command.handle(**self.options)
+
+        mock_acquire_lock.assert_called_once_with(key='shard_{}'.format(self.source_shard.id), shared=False)
+        self.source_shard.refresh_from_db()
+        self.assertEqual(self.source_shard.state, State.ACTIVE)
+        self.assertEqual(self.source_shard.node_name, 'default')
 
 
 class ClearGeneratedPrimaryKeyTestCase(SimpleTestCase):

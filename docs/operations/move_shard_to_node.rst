@@ -28,7 +28,12 @@ Steps
 
 3. On success, point the shard's registry row at the target node and restore the shard and mapping objects to their
    previous state. On failure the transaction rolls back, the states are restored, and the command can simply be run
-   again - including when the failure happened while entering maintenance.
+   again - including when the failure happened while entering maintenance. The locks are released once the shard is
+   restored, so a ``use_shard_for()`` that waits for the lock of its mapping value enters the shard on the node where
+   it is after the move, whether the move succeeded or failed. ``UseShardMiddleware`` and a task of a shard enter the
+   shard with ``use_shard()``, which waits for the lock of the shard instead. Once it holds the lock, it reads the shard
+   again, and raises ``StateException`` when the move succeeded, because the shard is then on another node than the one
+   that it was given.
 
 What is left behind
 -------------------

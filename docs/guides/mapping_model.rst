@@ -156,9 +156,11 @@ entered, and the contexts that are entered later wait for the command:
   shards stay active. A ``use_shard_for()`` that waits for the lock reads the row once the command is done, and enters
   the target shard. See :doc:`/operations/move_data_to_shard`.
 * ``move_shard_to_node`` takes the exclusive lock of the shard, puts the shard in maintenance, and then takes the
-  exclusive lock of each of its mapping values and puts their rows in maintenance until the shard is on its new node. A
-  ``use_shard_for()`` that is entered in the meantime reads the shard in maintenance, and raises ``StateException``.
-  See :doc:`/operations/move_shard_to_node`.
+  exclusive lock of each of its mapping values and puts their rows in maintenance until the shard is on its new node.
+  When the move succeeds, a ``use_shard_for()`` that waits for the lock of one of those mapping values reads the row
+  once the shard is on its new node, and enters the shard there. A ``use_shard_for()`` of a mapping value that the
+  command does not lock, such as a value created during the move, reads the shard in maintenance, and raises
+  ``StateException``. See :doc:`/operations/move_shard_to_node`.
 
 ``use_shard_for()`` does not wait for the lock of the shard: a move command that holds it waits for the locks of the
 mapping values, so waiting for it would make both wait for each other. When a move command holds or waits for the lock
