@@ -43,7 +43,8 @@ class MigrationPlacementTestCase(ShardingTestCase):
 
     def relation_exists(self, db_name, schema_name):
         """
-        Whether a table or a view of that name lives in that schema. Both are relations, so one query covers them.
+        Returns whether a table or a view of that name lives in that schema. Both are relations, so one query covers
+        them.
         """
         cursor = connection.cursor()
         cursor.execute(

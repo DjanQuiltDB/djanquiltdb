@@ -1313,10 +1313,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     def entered_use_shards_hold_locks(self, lock_keys, *, only_if_the_state_was_checked):
         """
-        Whether this connection holds every one of ``lock_keys`` for a use_shard that took them before it checked its
-        shard: for the session, while the use_shard contexts that took them are entered, or for the transaction, until
-        it ends. When ``only_if_the_state_was_checked`` is True, only the locks of a use_shard that also checked that
-        its shard is active count. Returns False when ``lock_keys`` is empty.
+        Returns whether this connection holds every one of ``lock_keys`` for a use_shard that took them before it
+        checked its shard: for the session, while the use_shard contexts that took them are entered, or for the
+        transaction, until it ends. When ``only_if_the_state_was_checked`` is True, only the locks of a use_shard that
+        also checked that its shard is active count. Returns False when ``lock_keys`` is empty.
 
         The move commands take the exclusive lock of a shard before they change the shard, so these locks keep the move
         commands of other sessions from changing it. PostgreSQL gives this session the exclusive lock while it holds

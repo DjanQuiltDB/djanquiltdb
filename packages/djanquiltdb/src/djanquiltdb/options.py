@@ -179,7 +179,7 @@ class ShardOptions:
         return shard_lock_is_held and mapping_lock_is_held
 
     def is_public_schema(self):
-        """Whether this target is a node's public schema rather than a shard's."""
+        """Returns whether this target is a node's public schema rather than a shard's."""
         return self.schema_name == PUBLIC_SCHEMA_NAME
 
     def use(self):

@@ -18,7 +18,7 @@ MIRRORED_LATER_MODULES = {'migration_tests': 'migration_tests.test_migrations_mi
 class CreateMissingMirroredTableTestCase(MigrationPlacementTestCase):
     def relation_exists_on_node(self, node_name, db_name, schema_name):
         """
-        Whether a table or a view of that name is in that schema of that node.
+        Returns whether a table or a view of that name is in that schema of that node.
         """
         with connections[node_name].cursor() as cursor:
             cursor.execute(

@@ -969,7 +969,7 @@ def create_schema_on_node(schema_name, node_name=None, migrate=True):
 
 def table_exists(connection, db_table):
     """
-    Whether the schema of ``connection`` has a table named ``db_table``.
+    Returns whether the schema of ``connection`` has a table named ``db_table``.
     """
     with connection.cursor() as cursor:
         return db_table in connection.introspection.table_names(cursor)
@@ -1275,10 +1275,10 @@ def get_placement(app_label, model_name):
 
 def relation_with_a_model_on_a_single_node_is_allowed(*, referred_mode, referred_node, referring_mode, referring_node):
     """
-    Whether a relation is allowed from the model with ``referring_mode`` and ``referring_node`` to the model with
-    ``referred_mode`` and ``referred_node``, when either model is on a single node. Only a model on the same node may
-    refer to a model on a single node, and a model on a single node may refer only to a public or mirrored model, which
-    every node has. Returns None when neither model is on a single node. The router and the system check
+    Returns whether a relation is allowed from the model with ``referring_mode`` and ``referring_node`` to the model
+    with ``referred_mode`` and ``referred_node``, when either model is on a single node. Only a model on the same node
+    may refer to a model on a single node, and a model on a single node may refer only to a public or mirrored model,
+    which every node has. Returns None when neither model is on a single node. The router and the system check
     djanquiltdb.E005 both answer with this function.
     """
     single_node = ShardingMode.SINGLE_NODE_UNSHARDED
