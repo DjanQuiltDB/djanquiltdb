@@ -55,7 +55,7 @@ schema that cannot live in the library.
 
 .. autoclass:: ShardOptions
     :members:
-    :exclude-members: lock_keys
+    :exclude-members: lock_keys, lock_keys_by_node, locks_are_held_by_entered_use_shards
 
 
 Natural keys
@@ -90,7 +90,10 @@ Utilities
 .. automodule:: djanquiltdb.utils
    :members: use_shard, use_shard_for, get_shard_for, for_each_shard, create_template_schema, shard_selector_regex,
       shard_selector_pattern, session_shard_selector_attribute_name
-   :exclude-members: copy_for_one_call, read_shard_after_locking, check_shard_after_locking
+   :exclude-members: copy_for_one_call, read_shard_after_locking, check_shard_after_locking, acquire_lock,
+      take_locks_on_node, try_to_take_lock_on_node, release_lock, add_its_locks_to_counts,
+      remove_its_session_locks_from_counts, start_entry, finish_entry, take_lock_of_mapping_value,
+      take_lock_of_shard_without_waiting
 
 
 Migration operations

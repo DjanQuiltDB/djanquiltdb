@@ -4,9 +4,11 @@ from djanquiltdb import State
 from djanquiltdb.postgresql_backend.base import PUBLIC_SCHEMA_NAME
 from djanquiltdb.utils import (
     StateException,
+    entered_use_shards_hold_lock_of_mapping_value,
     get_mapping_class,
     get_shard_class,
     mapping_lock_key,
+    node_where_mapping_table_is_read,
     public_schema_alias_for_reading,
     shard_lock_key,
     use_shard,
@@ -121,8 +123,10 @@ class ShardOptions:
     @property
     def lock_keys(self):
         """
-        The names of the advisory locks that use_shard takes for these options: one for the shard id and one for the
-        mapping value, when the options have them.
+        The names of the advisory locks that a shard connection with ``lock_on_execute`` takes around each statement for
+        these options, on the node of the shard: one for the shard id and one for the mapping value, when the options
+        have them. The move commands take the exclusive lock of a mapping value on every node, so they wait for such a
+        statement.
         """
         lock_keys = []
 
@@ -134,8 +138,48 @@ class ShardOptions:
 
         return lock_keys
 
+    def lock_keys_by_node(self):
+        """
+        The names of the advisory locks that use_shard takes for these options, by the node that it takes them on: the
+        lock of the shard id on the node of the shard, and the lock of the mapping value on the node where the mapping
+        table is read, when the options have them. ``use_shard_for()`` takes the lock of the mapping value before it
+        reads the mapping value, and so before it knows the node of the shard. On a node that has both locks, the lock
+        of the shard comes first.
+        """
+        lock_keys_by_node = {}
+
+        if self.shard_id is not None:
+            lock_keys_by_node.setdefault(self.node_name, []).append(shard_lock_key(self.shard_id))
+
+        if self.mapping_value is not None:
+            lock_keys_by_node.setdefault(node_where_mapping_table_is_read(), []).append(
+                mapping_lock_key(self.mapping_value)
+            )
+
+        return lock_keys_by_node
+
+    def locks_are_held_by_entered_use_shards(self, *, only_if_the_state_was_checked):
+        """
+        Returns whether the node connections hold every lock of these options for use_shard contexts that read the shard
+        while they held those locks: the lock of the shard on the node of the shard, as
+        ``DatabaseWrapper.entered_use_shards_hold_locks()`` reports it, and the lock of the mapping value on any node,
+        as ``entered_use_shards_hold_lock_of_mapping_value()`` reports it. Returns False when these options have no
+        locks.
+        """
+        if self.shard_id is None and self.mapping_value is None:
+            return False
+
+        shard_lock_is_held = self.shard_id is None or connections[self.node_name].entered_use_shards_hold_locks(
+            [shard_lock_key(self.shard_id)], only_if_the_state_was_checked=only_if_the_state_was_checked
+        )
+        mapping_lock_is_held = self.mapping_value is None or entered_use_shards_hold_lock_of_mapping_value(
+            self.mapping_value, only_if_the_state_was_checked=only_if_the_state_was_checked
+        )
+
+        return shard_lock_is_held and mapping_lock_is_held
+
     def is_public_schema(self):
-        """Whether this target is a node's public schema rather than a shard's."""
+        """Returns whether this target is a node's public schema rather than a shard's."""
         return self.schema_name == PUBLIC_SCHEMA_NAME
 
     def use(self):
@@ -144,7 +188,7 @@ class ShardOptions:
         have a mapping value, ``use_shard()`` of the shard when they have a shard id, and ``use_shard()`` of the node
         and schema in all other cases.
 
-        When the node connection holds all the advisory locks of these options for use_shard contexts that checked the
+        When the node connections hold all the advisory locks of these options for use_shard contexts that checked the
         shard, for the session while they are entered or for the transaction until it ends, use() returns a
         ``use_shard()`` of these options. That use_shard does not look up the shard, check its state or take locks, so
         that, for example, a sharded model method that runs while another shard is active runs no statements. Unless
@@ -155,8 +199,8 @@ class ShardOptions:
         if (
             self.lock
             and self.node_name is not None
-            and connections[self.node_name].entered_use_shards_hold_locks(
-                self.lock_keys, only_if_the_state_was_checked=self.kwargs.get('active_only_schemas', True)
+            and self.locks_are_held_by_entered_use_shards(
+                only_if_the_state_was_checked=self.kwargs.get('active_only_schemas', True)
             )
         ):
             return use_shard(**dict(self.options))

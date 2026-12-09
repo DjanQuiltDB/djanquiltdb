@@ -35,12 +35,10 @@ with these differences:
 On the primary node, or in a project with one node, both transactions are the same one, and ``atomic()`` opens one
 transaction, as Django's does.
 
-``atomic()`` decides whether to open the transaction on the primary node as well when it is called. In
-``with transaction.atomic():`` that is when the block is entered. A decorator is called when the function is decorated,
-which is usually when its module is imported and no shard is active, so a function decorated with
-``@transaction.atomic`` opens its transaction on the connection that is active when it runs, and never on the primary
-node as well. Use ``with transaction.atomic():`` inside the function for a block that writes a mirrored model from a
-shard on another node.
+``atomic()`` decides whether to open the transaction on the primary node as well when the block is entered. For a
+function decorated with ``@transaction.atomic``, that is each time the function is called, so the function opens its
+transaction on the connection that is active when it runs, and on the primary node as well when that connection is on
+another node.
 
 
 When to import ``djanquiltdb.transaction.atomic``
@@ -55,9 +53,14 @@ that takes ``atomic`` from Django while it is imported, before that moment, keep
 
 Django's ``atomic()`` there opens its transaction on one connection only: the bare decorator on the ``default``
 connection, whatever shard is active, and ``atomic()`` with parentheses on the active connection, without the primary
-node. Import DjanQuiltDB's ``atomic()`` in those modules instead, so that a decorated function opens its transaction on
-the connection that is active when it runs, such as the shard of the instance that a method of a sharded model runs
-in::
+node. Inside a function decorated with Django's ``atomic()``, a ``with transaction.atomic():`` on a shard of another
+node than the primary node is the outermost block on one of the two nodes: on the primary node for ``atomic()`` with
+parentheses, and on the node of the shard for the bare decorator when ``default`` is the primary node. It commits there
+when it exits, also when the function rolls back later.
+
+Import DjanQuiltDB's ``atomic()`` in those modules instead, so that a decorated function opens its transaction on the
+connection that is active when it runs, such as the shard of the instance that a method of a sharded model runs in, and
+on the primary node as well when that connection is on another node::
 
     from djanquiltdb.transaction import atomic
 
@@ -82,6 +85,47 @@ the transaction, so that the transaction is on the connection of the shard::
         ...
 
 A transaction that is opened before ``use_shard()`` is on the connection that was active then.
+
+
+Nesting
+-------
+
+``transaction.atomic()`` nests as Django's does: a block inside another one makes a savepoint, and when the inner block
+rolls back, it rolls back to that savepoint. On a shard of another node than the primary node, the inner block makes a
+savepoint on the primary node and on the node of the shard, and rolling it back rolls back both::
+
+    with use_shard_for('acme'), transaction.atomic():
+        invoice = Invoice.objects.create(...)
+
+        try:
+            with transaction.atomic():
+                InvoiceNumber.objects.create(...)
+                raise ValueError()
+        except ValueError:
+            pass
+
+        # The invoice is still there, and the invoice number is rolled back on the primary node.
+
+The inner block makes a savepoint on both nodes when the outer block was opened inside the shard. A block that is
+opened before ``use_shard()`` is on the primary node only, so an inner block inside a shard of another node is the
+outermost block on the node of the shard. It makes a savepoint on the primary node, but it opens a transaction on the
+node of the shard, and commits it when it exits. When the outer block rolls back later, it rolls back the primary node
+only, and what the inner block wrote in the shard stays::
+
+    with transaction.atomic():
+        with use_shard_for('acme'), transaction.atomic():
+            Invoice.objects.create(...)  # Committed when the inner block exits.
+
+        raise ValueError()  # Rolls back the primary node only.
+
+To make the writes in the shard roll back with the outer block, enter the shard before you open the outer block.
+
+A ``use_shard_for()`` inside a transaction keeps the lock of its mapping value until the transaction ends, also after it
+is left, and a move command of that mapping value waits until then. :ref:`mapping_model_locks` describes what to avoid
+in such a transaction.
+
+``atomic(durable=True)``, ``transaction_for_nodes()`` and ``transaction_for_every_node()`` raise ``RuntimeError`` inside
+another atomic block.
 
 
 Transactions on several nodes

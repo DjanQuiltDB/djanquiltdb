@@ -147,8 +147,10 @@ class SessionStore(BaseSessionStore):
             self._session_key = None
             return {}
 
+        shard_context = use_shard_for(self.shard_selector)
+
         try:
-            shard_context = use_shard_for(self.shard_selector)
+            shard_context.enable()
         except ObjectDoesNotExist:
             # The mapping table has no shard for the selector, for example because the mapping was deleted. Like
             # Django's database backend with a key it does not find, the session is read as new and empty; the
@@ -157,8 +159,10 @@ class SessionStore(BaseSessionStore):
             self.__shard_selector = None
             return {}
 
-        with shard_context:
+        try:
             return super().load()
+        finally:
+            shard_context.disable()
 
     def save(self, must_create=False):
         with use_shard_for(self.shard_selector):
@@ -168,13 +172,18 @@ class SessionStore(BaseSessionStore):
         if self.shard_selector is None:
             # The session wasn't properly initialized
             return
+        shard_context = use_shard_for(self.shard_selector)
+
         try:
-            shard_context = use_shard_for(self.shard_selector)
+            shard_context.enable()
         except ObjectDoesNotExist:
             # The mapping table has no shard for the selector, so there is no shard to delete the session from.
             return
-        with shard_context:
+
+        try:
             super().delete(session_key)
+        finally:
+            shard_context.disable()
 
     # Django's async session methods read and write the database directly instead of through the sync ones above, so
     # they would run outside the shard of the session. These are the methods that every other async method reaches.

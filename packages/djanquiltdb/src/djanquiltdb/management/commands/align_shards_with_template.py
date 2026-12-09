@@ -8,8 +8,9 @@ from djanquiltdb.utils import get_all_databases, get_template_name, schema_exist
 
 class Command(BaseCommand):
     help = (
-        'Give each shard the sequence ownership, sequence settings and persistence, primary key names and identity '
-        "sequence names of its node's template, and make its serial columns take their values from its own sequences."
+        'Give each shard the sequence ownership, sequence settings and persistence, and the names of the primary keys, '
+        "identity sequences, indexes and unique and exclusion constraints of its node's template, and make its serial "
+        'columns take their values from its own sequences.'
     )
 
     def add_arguments(self, parser):

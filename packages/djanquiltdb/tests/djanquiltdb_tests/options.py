@@ -337,6 +337,43 @@ class ShardOptionsTestCase(ShardingTestCase):
         )
         self.assertEqual(shard_options.lock_keys, ['shard_{}'.format(self.shard.id), 'mapping_42'])
 
+    def test_lock_keys_mapping_value_of_a_shard_on_another_node_than_the_primary_node(self):
+        """
+        Case: Get the lock keys from a ShardOptions instance that has a shard id and a mapping value, for a shard on the
+              other node, while the mapping table is read on the primary node.
+        Expected: List with `shard_<SHARD_ID>` and `mapping_<MAPPING_VALUE>` returned, so that a connection that locks
+                  each statement takes both locks on the other node, where the move commands take the exclusive lock
+                  of the mapping value too.
+        """
+        shard_options = ShardOptions(node_name='other', schema_name='test_schema', shard_id=7, mapping_value=42)
+        self.assertEqual(shard_options.lock_keys, ['shard_7', 'mapping_42'])
+
+    def test_lock_keys_by_node_of_a_shard_on_another_node_than_the_primary_node(self):
+        """
+        Case: Get the lock keys by node from a ShardOptions instance that has a shard id and a mapping value, for a
+              shard on the other node, while the mapping table is read on the primary node.
+        Expected: The lock of the shard on the other node, and the lock of the mapping value on the primary node, where
+                  use_shard reads the mapping value.
+        """
+        shard_options = ShardOptions(node_name='other', schema_name='test_schema', shard_id=7, mapping_value=42)
+        self.assertEqual(shard_options.lock_keys_by_node(), {'other': ['shard_7'], 'default': ['mapping_42']})
+
+    def test_lock_keys_by_node_with_a_mapping_table_that_is_read_on_the_active_node(self):
+        """
+        Case: Get the lock keys by node from a ShardOptions instance that has a shard id and a mapping value, for a
+              shard on the default node, while the mapping model sets route_to_primary_db to False and the public
+              schema of the other node is the active connection.
+        Expected: The lock of the shard on the default node, and the lock of the mapping value on the other node, where
+                  use_shard reads the mapping value.
+        """
+        shard_options = ShardOptions(node_name='default', schema_name='test_schema', shard_id=7, mapping_value=42)
+
+        with mock.patch.object(OrganizationShard, 'route_to_primary_db', False):
+            with use_shard(node_name='other'):
+                lock_keys_by_node = shard_options.lock_keys_by_node()
+
+        self.assertEqual(lock_keys_by_node, {'default': ['shard_7'], 'other': ['mapping_42']})
+
     def test_lock_keys_mapping_value_zero(self):
         """
         Case: Get the lock keys from a ShardOptions instance that has a shard id and the mapping value 0

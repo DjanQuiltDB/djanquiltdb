@@ -4,12 +4,12 @@ import inspect
 import logging
 import re
 import warnings
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from functools import cache, wraps
 
 from django.apps import apps
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
+from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
 from django.core.management import call_command
 from django.core.signals import setting_changed
 from django.db import DatabaseError, ProgrammingError, connections, router
@@ -84,15 +84,25 @@ def stored_mapping_value(mapping_value):
     """
     Returns the value that the mapping field stores for ``mapping_value``. When the mapping field is a foreign key, the
     mapping value can be a model instance. The stored value is then the primary key of the instance, or the field that
-    ``to_field`` names. Any other mapping value is returned as it is.
+    ``to_field`` names. Any other mapping value is converted with ``to_python()`` of the mapping field, so that another
+    spelling of the same value, such as ``'007'`` for 7 or a UUID in upper case, gives the same stored value. A mapping
+    value that the mapping field cannot convert, and any mapping value in a project without a mapping model, is
+    returned as it is.
     """
     from django.db.models import Model
 
-    if not isinstance(mapping_value, Model):
-        return mapping_value
-
     mapping_model = get_mapping_class()
     mapping_field = mapping_model and mapping_model._meta.get_field(mapping_model.mapping_field)
+
+    if not isinstance(mapping_value, Model):
+        if not mapping_field:
+            return mapping_value
+
+        try:
+            return mapping_field.to_python(mapping_value)
+        except ValidationError:
+            return mapping_value
+
     stored_field = mapping_field.target_field if mapping_field and mapping_field.is_relation else None
 
     return getattr(mapping_value, stored_field.attname) if stored_field else mapping_value.pk
@@ -100,13 +110,95 @@ def stored_mapping_value(mapping_value):
 
 def mapping_lock_key(mapping_value):
     """
-    Returns the name of the advisory lock of ``mapping_value``. ``use_shard_for()`` takes the shared lock of this name,
-    and the move commands take the exclusive lock. The name has the value that the mapping field stores, as
-    ``stored_mapping_value()`` returns it. ``use_shard_for()`` then locks the same key for a model instance and for
-    the value that the mapping field stores for that instance. The move commands read that stored value from the
-    mapping table, so they lock the same key too.
+    Returns the name of the advisory lock of ``mapping_value``. ``use_shard_for()`` takes the shared lock of this name
+    on the node where the mapping table is read, and the move commands take the exclusive lock on every node. The name
+    has the value that the mapping field stores, as ``stored_mapping_value()`` returns it. ``use_shard_for()`` then
+    locks the same key for a model instance and for the value that the mapping field stores for that instance. The move
+    commands read that stored value from the mapping table, so they lock the same key too.
     """
     return 'mapping_{}'.format(stored_mapping_value(mapping_value))
+
+
+def node_where_mapping_table_is_read():
+    """
+    Returns the name of the node where the mapping table is read: the primary node, unless the mapping model sets
+    ``route_to_primary_db`` to False, and then the active node. ``use_shard_for()`` takes the shared lock of its mapping
+    value on this node, before it reads the mapping value, so that it does not run statements on another node only to
+    take the lock.
+    """
+    mapping_model = get_mapping_class()
+    if not mapping_model:
+        raise ImproperlyConfigured('Missing or incorrect type of a setting QUILT_DB["{}"].'.format('MAPPING_MODEL'))
+
+    return public_schema_alias_for_reading(mapping_model)
+
+
+def entered_use_shards_hold_lock_of_mapping_value(mapping_value, *, only_if_the_state_was_checked):
+    """
+    Returns whether the connection of any node holds the shared lock of ``mapping_value`` for an entered use_shard that
+    read the mapping value while it held that lock, as ``DatabaseWrapper.entered_use_shards_hold_locks()`` reports it
+    for one node. The move commands take the exclusive lock of a mapping value on every node, so a lock on any node
+    keeps them from moving the mapping value. A use_shard_for() inside another one can read the mapping table on another
+    node than the outer one, when the mapping model sets ``route_to_primary_db`` to False, and then relies on the lock
+    of the outer one. This function runs no statements.
+    """
+    lock_keys = [mapping_lock_key(mapping_value)]
+
+    return any(
+        connections[node_name].entered_use_shards_hold_locks(
+            lock_keys, only_if_the_state_was_checked=only_if_the_state_was_checked
+        )
+        for node_name in get_all_databases()
+    )
+
+
+def acquire_exclusive_lock_of_mapping_value_on_every_node(mapping_value):
+    """
+    Takes the exclusive advisory lock of ``mapping_value`` on every node, in the order of ``get_all_databases()``, and
+    waits for each of them. The move commands take it this way, because ``use_shard_for()`` takes the shared lock on
+    the node where the mapping table is read, which is the active node when the mapping model sets
+    ``route_to_primary_db`` to False. When a node raises, this function releases the locks that it took on the nodes
+    before that node, and raises the error of that node.
+    """
+    lock_key = mapping_lock_key(mapping_value)
+    locked_node_names = []
+
+    try:
+        for node_name in get_all_databases():
+            connections[node_name].acquire_advisory_lock(key=lock_key, shared=False)
+            locked_node_names.append(node_name)
+    except BaseException:
+        # The error of the node that failed is the one to raise, so an error that a release raises is suppressed.
+        with contextlib.suppress(Exception):
+            release_exclusive_lock_on_nodes(lock_key, reversed(locked_node_names))
+        raise
+
+
+def release_exclusive_lock_of_mapping_value_on_every_node(mapping_value):
+    """
+    Releases the exclusive advisory lock of ``mapping_value`` on every node, in the reverse order of
+    ``get_all_databases()``. See ``release_exclusive_lock_on_nodes()`` for a node that raises.
+    """
+    release_exclusive_lock_on_nodes(mapping_lock_key(mapping_value), reversed(get_all_databases()))
+
+
+def release_exclusive_lock_on_nodes(lock_key, node_names):
+    """
+    Releases the exclusive advisory lock of ``lock_key`` on each node of ``node_names``, in that order. When a node
+    raises, this function goes on with the other nodes, so that they do not keep the lock, and raises the first error
+    afterwards.
+    """
+    first_error = None
+
+    for node_name in node_names:
+        try:
+            connections[node_name].release_advisory_lock(key=lock_key, shared=False)
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+
+    if first_error is not None:
+        raise first_error
 
 
 @cache
@@ -168,6 +260,11 @@ def _node_exists(node_name):
         raise ValueError("Connection '{}' does not exist. Is it listed in settings.DATABASES?".format(node_name))
 
 
+#: Advisory locks that a use_shard took on the connection of one node with one statement: the connection, the names of
+#: the locks, and whether the locks are scoped to the transaction of the connection.
+LocksTakenOnANode = namedtuple('LocksTakenOnANode', ['node_connection', 'lock_keys', 'locks_are_xact'])
+
+
 class use_shard(object):
     """
     use_shard can be used as a decorator and as context manager to send all queries in the scope to the correct shard.
@@ -176,14 +273,16 @@ class use_shard(object):
 
     Once it holds the lock of the shard, a use_shard that is not inside an entered use_shard of the same shard reads the
     shard again, in one query, and raises StateException when ``move_shard_to_node`` or ``move_data_to_shard`` changed
-    the shard after the shard that use_shard is given was read. ``use_shard_for()``, and a use_shard that is given a
-    mapping value, read the mapping value and its shard again instead. A use_shard of a shard whose locks this
-    connection already holds for a use_shard that checked the shard runs no statements: outside a transaction while that
-    use_shard is entered, because it holds the locks for the session until it is left, and inside a transaction until
-    the transaction ends, or until a rollback to a savepoint that was set before the locks were taken, because
-    PostgreSQL holds transaction-scoped locks until then. A use_shard with ``active_only_schemas`` False does not check
-    the state, so a later use_shard of the shard that does check it takes the locks and reads the shard itself. So does
-    a use_shard after this connection took the exclusive lock of the shard, as a move command on this connection does.
+    the shard after the shard that use_shard is given was read. A use_shard that is given a mapping value reads the
+    mapping value and its shard again instead, and takes the lock of the mapping value on the node where the mapping
+    table is read. ``use_shard_for()`` reads the mapping value once, under the lock of the mapping value. A use_shard of
+    a shard whose locks the node connections already hold for a use_shard that checked the shard runs no statements:
+    outside a transaction while that use_shard is entered, because it holds the locks for the session until it is left,
+    and inside a transaction until the transaction ends, or until a rollback to a savepoint that was set before the
+    locks were taken, because PostgreSQL holds transaction-scoped locks until then. A use_shard with
+    ``active_only_schemas`` False does not check the state, so a later use_shard of the shard that does check it takes
+    the locks and reads the shard itself. So does a use_shard after this connection took the exclusive lock of the
+    shard, as a move command on this connection does.
 
     use_shard does not check that the schema of the shard exists when it is entered. The first query in a shard whose
     schema does not exist raises IntegrityError.
@@ -245,16 +344,17 @@ class use_shard(object):
         Sets the state that this context keeps while it is entered to the state of a context that is not entered.
         """
         self._enabled = False
-        self._locks_are_xact = False
-        # The lock keys that this context adds to the lock counts of the node connection, and removes from those counts
-        # when it is left, and whether it also adds them to the counts of the contexts that checked the state.
-        self._counted_session_lock_keys = []
-        self._counted_session_lock_keys_checked_the_state = False
-        # Whether this context took the locks of the shard itself, so that it releases them when it is left. A context
-        # whose locks are held by other entered use_shard contexts takes no locks of its own, and neither does a
-        # context that has no lock keys.
+        # The advisory locks that this context took itself, one entry for each time that it took locks on a node, in
+        # the order in which it took them. A context whose locks are held by other entered use_shard contexts takes no
+        # locks of its own, and neither does a context that has no lock keys.
+        self._locks_taken_on_nodes = []
+        # Whether this context added the locks that it took to the lock counts or the transaction records of their node
+        # connections, and whether it also added them to the counts of the contexts that checked the state. A context
+        # removes its session-scoped locks from those counts when it is left.
+        self._its_locks_are_counted = False
+        self._its_locks_are_counted_with_state_check = False
+        # Whether this context took locks itself, so that it releases them when it is left.
         self._holds_its_own_locks = False
-        self._node_connection = None
         self._connection = None
 
     @property
@@ -303,20 +403,124 @@ class use_shard(object):
         return context
 
     def acquire_lock(self):
-        # Record how the locks are scoped: inside a transaction acquire_locks takes transaction-scoped locks,
-        # which the transaction's own commit or rollback releases.
-        self._locks_are_xact = self.connection.in_atomic_block
-        self.connection.acquire_locks()
+        """
+        Takes the shared advisory locks of ``self.options`` on each node that ``ShardOptions.lock_keys_by_node()``
+        names, and waits for each of them.
+        """
+        for node_name, lock_keys in self.options.lock_keys_by_node().items():
+            self.take_locks_on_node(node_name, lock_keys)
+
+    def take_locks_on_node(self, node_name, lock_keys):
+        """
+        Takes the shared advisory locks of ``lock_keys`` on the connection of ``node_name`` in one statement, and waits
+        for them. Inside a transaction of that connection, the locks are transaction-scoped, so that the commit or
+        rollback of the transaction releases them.
+        """
+        node_connection = connections[node_name]
+        locks_are_xact = node_connection.in_atomic_block
+        node_connection.acquire_advisory_lock_for_each_key(lock_keys, shared=True, xact=locks_are_xact)
+        self._locks_taken_on_nodes.append(LocksTakenOnANode(node_connection, lock_keys, locks_are_xact))
+
+    def try_to_take_lock_on_node(self, node_name, lock_key):
+        """
+        Takes the shared advisory lock of ``lock_key`` on the connection of ``node_name`` unless another session holds
+        or waits for its exclusive lock, and returns whether it took the lock. Like take_locks_on_node(), it takes a
+        transaction-scoped lock inside a transaction of that connection.
+        """
+        node_connection = connections[node_name]
+        locks_are_xact = node_connection.in_atomic_block
+
+        if not node_connection.try_to_acquire_shared_advisory_lock(lock_key, xact=locks_are_xact):
+            return False
+
+        self._locks_taken_on_nodes.append(LocksTakenOnANode(node_connection, [lock_key], locks_are_xact))
+        return True
 
     def release_lock(self):
-        if not self._locks_are_xact:
-            self.connection.release_locks()
+        """
+        Releases the session-scoped locks that this context took, with one statement on each node, starting with the
+        node that it took locks on last. The transaction-scoped locks stay until the transaction ends. When a node
+        raises, this method goes on with the other nodes, so that they do not keep the locks, and raises the first error
+        afterwards.
+        """
+        session_lock_keys_by_connection = []
+
+        for locks in reversed(self._locks_taken_on_nodes):
+            if locks.locks_are_xact:
+                continue
+
+            for node_connection, lock_keys in session_lock_keys_by_connection:
+                if node_connection is locks.node_connection:
+                    lock_keys.extend(locks.lock_keys)
+                    break
+            else:
+                session_lock_keys_by_connection.append((locks.node_connection, list(locks.lock_keys)))
+
+        self._locks_taken_on_nodes = []
+        first_error = None
+
+        for node_connection, lock_keys in session_lock_keys_by_connection:
+            try:
+                node_connection.release_advisory_lock_for_each_key(lock_keys, shared=True)
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+
+        if first_error is not None:
+            raise first_error
+
+    def add_its_locks_to_counts(self, *, state_was_checked):
+        """
+        Adds the session-scoped locks that this context took to the lock counts of their node connections, and records
+        its transaction-scoped locks on their node connections, so that a use_shard that is entered while those locks
+        are held takes no locks of its own. When ``state_was_checked`` is True, it also adds them to the counts and
+        records of the contexts that checked that their shard is active.
+        """
+        for locks in self._locks_taken_on_nodes:
+            if locks.locks_are_xact:
+                locks.node_connection.record_transaction_locks(
+                    locks.lock_keys, with_a_check_of_the_state=state_was_checked
+                )
+                continue
+
+            locks.node_connection.session_locks_of_entered_use_shards.update(locks.lock_keys)
+
+            if state_was_checked:
+                locks.node_connection.session_locks_of_entered_use_shards_that_checked_the_state.update(locks.lock_keys)
+
+        self._its_locks_are_counted = True
+        self._its_locks_are_counted_with_state_check = state_was_checked
+
+    def remove_its_session_locks_from_counts(self):
+        """
+        Removes the session-scoped locks that this context took from the lock counts of their node connections.
+        """
+        for locks in self._locks_taken_on_nodes:
+            if locks.locks_are_xact:
+                continue
+
+            node_connection = locks.node_connection
+            # Closing the connection resets the counts, so the count of a key can be zero before the context that added
+            # the key is left. The unary plus removes the counts that drop below one.
+            held_lock_keys = node_connection.session_locks_of_entered_use_shards
+            held_lock_keys.subtract(locks.lock_keys)
+            node_connection.session_locks_of_entered_use_shards = +held_lock_keys
+            # Once no entered context that holds a key is left, no check of the key is stale.
+            node_connection.session_lock_keys_whose_check_is_stale.intersection_update(+held_lock_keys)
+
+            if self._its_locks_are_counted_with_state_check:
+                checked_lock_keys = node_connection.session_locks_of_entered_use_shards_that_checked_the_state
+                checked_lock_keys.subtract(locks.lock_keys)
+                node_connection.session_locks_of_entered_use_shards_that_checked_the_state = +checked_lock_keys
+
+        self._its_locks_are_counted = False
+        self._its_locks_are_counted_with_state_check = False
 
     def read_shard_after_locking(self):
         """
         Reads the shard of ``self.options`` again, and returns it. When the options have a mapping value, as they have
-        for use_shard_for and for a use_shard that is given a mapping value, this method reads the shard of the mapping
-        value from the mapping table, and returns None when the mapping table does not have the mapping value. Unless
+        for a use_shard that is given a mapping value, this method reads the shard of the mapping value from the mapping
+        table, and returns None when the mapping table does not have the mapping value. Unless
         ``active_only_schemas`` is False, it then raises StateException when the mapping object or its shard is not
         active. Without a mapping value, this method reads the shard from the shard registry, and returns None when the
         registry does not have the shard.
@@ -372,12 +576,15 @@ class use_shard(object):
                 shard.state,
             )
 
-    @async_unsafe('use_shard cannot be entered on the event loop: ' + NOT_ASYNC_SAFE)
-    def enable(self):
-        from djanquiltdb.router import get_active_connection, set_active_connection  # Prevent cyclic imports
+    def start_entry(self):
+        """
+        Raises RuntimeError when this context is entered already, and otherwise saves the active connection, which this
+        context makes active again when it is left. A context keeps the state of one entry, so it cannot be entered
+        again before it is left. A function that is decorated with this context enters a copy of it for each call
+        instead.
+        """
+        from djanquiltdb.router import get_active_connection  # Prevent cyclic imports
 
-        # A context keeps the state of one entry, so it cannot be entered again before it is left. A function that is
-        # decorated with this context enters a copy of it for each call instead.
         if self._enabled:
             raise RuntimeError(
                 'This use_shard for {}|{} is entered already, and cannot be entered again.'.format(
@@ -385,59 +592,60 @@ class use_shard(object):
                 )
             )
 
-        # First: Look up the connection of the node, so that an unknown node raises an error here. The connection
-        # property builds the connection to the target the first time that code reads it.
-        self._node_connection = connections[self.options.node_name]
         self._connection = None
-
-        # Second: Save the old connection
         self._old_connection = get_active_connection()
 
-        # Third: Take the advisory locks of the shard and of the mapping value (if there is one), and check the shard
-        # again once this context holds the locks. Locks that are held for the session are added to the lock counts of
-        # the node connection, and locks that are held for the transaction are recorded on it, with whether this context
-        # checked that the shard is active. When the node connection already holds all of these locks for a use_shard
+    def finish_entry(self, *, state_was_checked):
+        """
+        Counts the locks that this context took, with whether it checked that its shard is active, and makes the
+        options of this context the active connection.
+        """
+        from djanquiltdb.router import set_active_connection  # Prevent cyclic imports
+
+        if self._locks_taken_on_nodes:
+            self._holds_its_own_locks = True
+            self.add_its_locks_to_counts(state_was_checked=state_was_checked)
+
+        set_active_connection(self.options)
+        self._enabled = True
+
+        return self
+
+    @async_unsafe('use_shard cannot be entered on the event loop: ' + NOT_ASYNC_SAFE)
+    def enable(self):
+        self.start_entry()
+
+        # Look up the connection of the node, so that an unknown node raises an error here. The connection property
+        # builds the connection to the target the first time that code reads it.
+        connections[self.options.node_name]
+
+        # Take the advisory locks of the shard and of the mapping value (if there is one), and check the shard again
+        # once this context holds the locks. When the node connections already hold all of these locks for a use_shard
         # that checked the shard, this context takes no locks and does not check the shard: the locks are held until
         # after this context is left, or until the transaction ends, so the move commands cannot have changed the shard
         # since it was checked. A context that checks that the shard is active relies only on the locks of a use_shard
         # that checked that too, so inside a use_shard with active_only_schemas False, it takes the locks and reads the
-        # shard itself. A context for a node and a schema without a shard id or a mapping value has no locks to take, so
-        # it takes none and builds no connection.
-        lock_keys = self.options.lock_keys if self.options.lock else []
+        # shard itself. A context for a node and a schema without a shard id or a mapping value has no locks to take,
+        # so it takes none and builds no connection.
         checks_that_the_shard_is_active = self._kwargs.get('active_only_schemas', True)
 
-        if lock_keys and not self._node_connection.entered_use_shards_hold_locks(
-            lock_keys, only_if_the_state_was_checked=checks_that_the_shard_is_active
+        if (
+            self.options.lock
+            and self.options.lock_keys_by_node()
+            and not self.options.locks_are_held_by_entered_use_shards(
+                only_if_the_state_was_checked=checks_that_the_shard_is_active
+            )
         ):
-            self.acquire_lock()
+            try:
+                self.acquire_lock()
 
-            if self.options.shard_id is not None:
-                try:
+                if self.options.shard_id is not None:
                     self.check_shard_after_locking()
-                except BaseException:
-                    self.release_lock()
-                    raise
+            except BaseException:
+                self.release_lock()
+                raise
 
-            self._holds_its_own_locks = True
-
-            if self._locks_are_xact:
-                self._node_connection.record_transaction_locks(
-                    lock_keys, with_a_check_of_the_state=checks_that_the_shard_is_active
-                )
-            else:
-                self._counted_session_lock_keys = lock_keys
-                self._counted_session_lock_keys_checked_the_state = checks_that_the_shard_is_active
-                self._node_connection.session_locks_of_entered_use_shards.update(lock_keys)
-
-                if checks_that_the_shard_is_active:
-                    self._node_connection.session_locks_of_entered_use_shards_that_checked_the_state.update(lock_keys)
-
-        # Fourth: Set the new active schema
-        set_active_connection(self.options)
-
-        self._enabled = True
-
-        return self
+        return self.finish_entry(state_was_checked=checks_that_the_shard_is_active)
 
     def disable(self):
         if not self._enabled:
@@ -445,34 +653,21 @@ class use_shard(object):
 
         from djanquiltdb.router import set_active_connection  # Prevent cyclic imports
 
-        if self._holds_its_own_locks:
-            if self._counted_session_lock_keys:
-                # Closing the connection resets the counts, so the count of a key can be zero before the context that
-                # added the key is left. The unary plus removes the counts that drop below one.
-                held_lock_keys = self._node_connection.session_locks_of_entered_use_shards
-                held_lock_keys.subtract(self._counted_session_lock_keys)
-                self._node_connection.session_locks_of_entered_use_shards = +held_lock_keys
-                # Once no entered context that holds a key is left, no check of the key is stale.
-                self._node_connection.session_lock_keys_whose_check_is_stale.intersection_update(+held_lock_keys)
+        # The active connection is kept per thread, and nothing resets it between requests, so the old connection is
+        # made active again also when releasing the locks raises.
+        try:
+            if self._holds_its_own_locks:
+                if self._its_locks_are_counted:
+                    self.remove_its_session_locks_from_counts()
 
-                if self._counted_session_lock_keys_checked_the_state:
-                    checked_lock_keys = self._node_connection.session_locks_of_entered_use_shards_that_checked_the_state
-                    checked_lock_keys.subtract(self._counted_session_lock_keys)
-                    self._node_connection.session_locks_of_entered_use_shards_that_checked_the_state = (
-                        +checked_lock_keys
-                    )
+                self.release_lock()
+        finally:
+            self._holds_its_own_locks = False
 
-                self._counted_session_lock_keys = []
-                self._counted_session_lock_keys_checked_the_state = False
+            # Set the active connection to the old connection
+            set_active_connection(self._old_connection)
 
-            self.release_lock()
-
-        self._holds_its_own_locks = False
-
-        # Set the active connection to the old connection
-        set_active_connection(self._old_connection)
-
-        self._enabled = False  # Make sure we cannot call disable multiple times
+            self._enabled = False  # Make sure we cannot call disable multiple times
 
 
 def public_schema_alias_for_reading(model):
@@ -575,6 +770,15 @@ class use_shard_for(use_shard):
 
     :note: If the mapping model has a state, it will raise a StateException if the state is not State.ACTIVE.
 
+    :note: use_shard_for reads the mapping value when it is entered, not when it is constructed. Entering it raises the
+        DoesNotExist of the mapping model for a mapping value that the mapping table does not have, and its ``options``
+        are None until it is entered.
+
+    :note: Inside a transaction, use_shard_for keeps the lock of the mapping value until the transaction ends, also
+        after it is left, and also when entering it raises. A move command of that mapping value waits until then. Do
+        not enter ``use_shard()`` of the same shard later in that transaction: ``move_shard_to_node`` holds the lock of
+        the shard while it waits for the lock of the mapping value, so the two would wait for each other.
+
     :param target_value: Value for mapping_field in your mapping table
     :param bool active_only_schemas: True by default. Raises a StateException when the mapping table or the shard
         has a non active state.
@@ -628,8 +832,88 @@ class use_shard_for(use_shard):
     """
 
     def __init__(self, target_value, **kwargs):
-        shard = get_shard_for(target_value, active_only=kwargs.get('active_only_schemas', True))
-        super().__init__(shard=shard, mapping_value=target_value, **kwargs)
+        if not get_mapping_class():
+            raise ImproperlyConfigured('Missing or incorrect type of a setting QUILT_DB["{}"].'.format('MAPPING_MODEL'))
+
+        # Mark that a use_shard context manager activates these options.
+        kwargs['use_shard'] = True
+        kwargs['mapping_value'] = target_value
+        self._kwargs = kwargs
+        self.target_value = target_value
+        # The options of the shard of the mapping value, which this context sets when it is entered.
+        self.options = None
+
+        self._clear_entry_state()
+
+    @async_unsafe('use_shard_for cannot be entered on the event loop: ' + NOT_ASYNC_SAFE)
+    def enable(self):
+        """
+        Takes the shared lock of the mapping value on the node where the mapping table is read, waiting for it, and then
+        reads the mapping value and its shard, once. Then takes the shared lock of the shard on the node of the shard,
+        without waiting for it.
+
+        What this context reads under the lock of the mapping value stays current while it holds the lock:
+        ``move_data_to_shard`` takes the exclusive lock of the mapping value on every node before it moves the mapping
+        value, and ``move_shard_to_node`` takes the exclusive lock of the shard, puts the shard in maintenance, and then
+        takes the exclusive locks of the mapping values of the shard on every node. Either the command waits for this
+        lock, or this context reads the shard in maintenance, also for a mapping value that is created after the command
+        lists the mapping values of the shard.
+
+        The command holds the exclusive lock of the shard while it waits for the locks of the mapping values, so this
+        context does not wait for the lock of the shard while it holds the lock of the mapping value. When another
+        session holds or waits for the exclusive lock of the shard, this context raises StateException with the state
+        MAINTENANCE instead, also when ``active_only_schemas`` is False. A context that is entered a moment later reads
+        the shard in maintenance. When ``lock`` is False, it takes no locks.
+        """
+        from djanquiltdb.options import ShardOptions  # Prevent cyclic imports
+
+        self.start_entry()
+        checks_that_the_shard_is_active = self._kwargs.get('active_only_schemas', True)
+        takes_locks = self._kwargs.get('lock', True)
+
+        try:
+            if takes_locks:
+                self.take_lock_of_mapping_value(checks_that_the_shard_is_active)
+
+            shard = get_shard_for(self.target_value, active_only=checks_that_the_shard_is_active)
+            self.options = ShardOptions.from_shard(shard, **self._kwargs)
+
+            if takes_locks:
+                self.take_lock_of_shard_without_waiting(shard, checks_that_the_shard_is_active)
+        except BaseException:
+            self.release_lock()
+            raise
+
+        return self.finish_entry(state_was_checked=checks_that_the_shard_is_active)
+
+    def take_lock_of_mapping_value(self, checks_that_the_shard_is_active):
+        """
+        Takes the shared lock of the mapping value on the node where the mapping table is read and waits for it, unless
+        the connection of a node holds it for an entered use_shard that read the shard while it held that lock.
+        """
+        if not entered_use_shards_hold_lock_of_mapping_value(
+            self.target_value, only_if_the_state_was_checked=checks_that_the_shard_is_active
+        ):
+            self.take_locks_on_node(node_where_mapping_table_is_read(), [mapping_lock_key(self.target_value)])
+
+    def take_lock_of_shard_without_waiting(self, shard, checks_that_the_shard_is_active):
+        """
+        Takes the shared lock of ``shard`` on the node of the shard, unless the connection of that node holds it for an
+        entered use_shard that read the shard while it held that lock. Raises StateException with the state MAINTENANCE
+        when another session holds or waits for the exclusive lock of the shard, as a move command does.
+        """
+        lock_key = shard_lock_key(shard.id)
+
+        if connections[shard.node_name].entered_use_shards_hold_locks(
+            [lock_key], only_if_the_state_was_checked=checks_that_the_shard_is_active
+        ):
+            return
+
+        if not self.try_to_take_lock_on_node(shard.node_name, lock_key):
+            raise StateException(
+                'Shard {} is locked by a move command, which puts the shard in maintenance'.format(shard),
+                State.MAINTENANCE,
+            )
 
 
 def get_new_shard_node():
@@ -685,7 +969,7 @@ def create_schema_on_node(schema_name, node_name=None, migrate=True):
 
 def table_exists(connection, db_table):
     """
-    Whether the schema of ``connection`` has a table named ``db_table``.
+    Returns whether the schema of ``connection`` has a table named ``db_table``.
     """
     with connection.cursor() as cursor:
         return db_table in connection.introspection.table_names(cursor)
@@ -991,10 +1275,10 @@ def get_placement(app_label, model_name):
 
 def relation_with_a_model_on_a_single_node_is_allowed(*, referred_mode, referred_node, referring_mode, referring_node):
     """
-    Whether a relation is allowed from the model with ``referring_mode`` and ``referring_node`` to the model with
-    ``referred_mode`` and ``referred_node``, when either model is on a single node. Only a model on the same node may
-    refer to a model on a single node, and a model on a single node may refer only to a public or mirrored model, which
-    every node has. Returns None when neither model is on a single node. The router and the system check
+    Returns whether a relation is allowed from the model with ``referring_mode`` and ``referring_node`` to the model
+    with ``referred_mode`` and ``referred_node``, when either model is on a single node. Only a model on the same node
+    may refer to a model on a single node, and a model on a single node may refer only to a public or mirrored model,
+    which every node has. Returns None when neither model is on a single node. The router and the system check
     djanquiltdb.E005 both answer with this function.
     """
     single_node = ShardingMode.SINGLE_NODE_UNSHARDED
@@ -1129,21 +1413,32 @@ class transaction_for_nodes(Atomic):
     """
 
     def __init__(self, nodes, savepoint=True, lock_models=(), durable=True):
-        # we don't support the 'using' argument of transaction.Atomic
+        # __enter__ and __exit__ set self.using to each of the nodes in turn, so Atomic gets no 'using' of its own.
+        super().__init__(using=None, savepoint=savepoint, durable=durable)
         self.databases = nodes
-        self.savepoint = savepoint
         self.lock_models = lock_models
-        self.durable = durable
 
     def __enter__(self):
-        for database in self.databases:
-            self.using = database
-            super().__enter__()  # will grab the connection corresponding to the database set in self.using
+        entered_databases = []
 
-            for model, mode in self.lock_models:
-                connection = connections[self.using]
-                cursor = connection.cursor()
-                cursor.execute('LOCK TABLE "{}" IN {} MODE'.format(model._meta.db_table, mode))
+        try:
+            for database in self.databases:
+                self.using = database
+                super().__enter__()  # will grab the connection corresponding to the database set in self.using
+                entered_databases.append(database)
+
+                for model, mode in self.lock_models:
+                    connection = connections[self.using]
+                    cursor = connection.cursor()
+                    cursor.execute('LOCK TABLE "{}" IN {} MODE'.format(model._meta.db_table, mode))
+        except BaseException as error:
+            # Leave each node that was entered, and pass the error on, so that the node rolls back and does not stay
+            # inside an atomic block. The error is raised, also when leaving a node raises another one.
+            for database in reversed(entered_databases):
+                self.using = database
+                with contextlib.suppress(Exception):
+                    super().__exit__(type(error), error, error.__traceback__)
+            raise
 
     def __exit__(self, exc_type, exc_value, traceback):
         # Exit every node even when one of them fails: otherwise a commit that raises on the first node

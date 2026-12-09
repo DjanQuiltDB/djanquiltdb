@@ -1,6 +1,9 @@
+import copy
 import inspect
 import re
 import threading
+import time
+import uuid
 from unittest import mock
 
 from asgiref.sync import sync_to_async
@@ -36,11 +39,13 @@ from djanquiltdb.postgresql_backend.base import DatabaseWrapper, ShardDatabaseWr
 from djanquiltdb.postgresql_backend.utils import LockCursorWrapperMixin
 from djanquiltdb.router import get_active_connection, set_active_connection
 from djanquiltdb.utils import (
+    LocksTakenOnANode,
     OverrideShardingModeWithLowercaseKeys,
     ShardingMode,
     State,
     StateException,
     _node_exists,
+    acquire_exclusive_lock_of_mapping_value_on_every_node,
     create_schema_on_node,
     create_template_schema,
     delete_schema,
@@ -64,9 +69,11 @@ from djanquiltdb.utils import (
     get_shard_for,
     get_sharding_mode,
     get_template_name,
+    mapping_lock_key,
     migrate_schema,
     move_model_to_schema,
     relation_with_a_model_on_a_single_node_is_allowed,
+    release_exclusive_lock_of_mapping_value_on_every_node,
     resolve_node_alias,
     schema_exists,
     session_shard_selector_attribute_name,
@@ -225,12 +232,55 @@ class ShardLockKeyTestCase(SimpleTestCase):
 class StoredMappingValueTestCase(SimpleTestCase):
     def test_a_value_that_is_not_a_model_instance(self):
         """
-        Case: Call stored_mapping_value() with the mapping values 7, 0 and 'north'.
-        Expected: Each value as it is.
+        Case: Call stored_mapping_value() with the mapping values 7, 0 and 'north', while the mapping field
+              organization_id of OrganizationShard is an integer field.
+        Expected: 7 and 0 as they are, and 'north' as it is too, because the integer field cannot convert it.
         """
         for mapping_value in (7, 0, 'north'):
             with self.subTest(mapping_value=mapping_value):
                 self.assertEqual(stored_mapping_value(mapping_value), mapping_value)
+
+    def test_another_spelling_of_an_integer(self):
+        """
+        Case: Call stored_mapping_value() with the mapping value '007', while the mapping field organization_id of
+              OrganizationShard is an integer field.
+        Expected: 7, the value that the mapping field stores, so that mapping_lock_key() gives the key that the move
+                  commands lock for the mapping value 7.
+        """
+        self.assertEqual(stored_mapping_value('007'), 7)
+        self.assertEqual(mapping_lock_key('007'), mapping_lock_key(7))
+
+    @isolate_apps('djanquiltdb')
+    def test_a_uuid_in_upper_case(self):
+        """
+        Case: Call stored_mapping_value() with a UUID in upper case, as a URL can have it, while the mapping field of
+              the mapping model is a UUID field.
+        Expected: The UUID, so that mapping_lock_key() gives the key that the move commands lock for the UUID that the
+                  mapping table stores, which is in lower case.
+        """
+
+        class TenantShard(models.Model):
+            shard = models.ForeignKey(Shard, on_delete=models.CASCADE, related_name='+')
+            tenant_uuid = models.UUIDField()
+
+            mapping_field = 'tenant_uuid'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        tenant_uuid = uuid.UUID('550e8400-e29b-41d4-a716-446655440000')
+
+        with mock.patch('djanquiltdb.utils.get_mapping_class', return_value=TenantShard):
+            self.assertEqual(stored_mapping_value(str(tenant_uuid).upper()), tenant_uuid)
+            self.assertEqual(mapping_lock_key(str(tenant_uuid).upper()), 'mapping_550e8400-e29b-41d4-a716-446655440000')
+
+    @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard'})
+    def test_a_value_without_a_mapping_model(self):
+        """
+        Case: Call stored_mapping_value() with the mapping value '007' in a project without a mapping model.
+        Expected: '007' as it is, because there is no mapping field to convert it with.
+        """
+        self.assertEqual(stored_mapping_value('007'), '007')
 
     def test_a_model_instance_for_a_mapping_field_that_is_not_a_foreign_key(self):
         """
@@ -686,8 +736,8 @@ class UseShardTestCase(ShardingTestCase):
     def test_enable_with_a_mapping_value_without_a_mapping_model(self):
         """
         Case: Use use_shard.enable() for a shard and a mapping value in a project without QUILT_DB['MAPPING_MODEL'].
-        Expected: ImproperlyConfigured, which get_shard_for raises when use_shard reads the mapping value again, and
-                  not an error about the missing mapping model.
+        Expected: ImproperlyConfigured about QUILT_DB['MAPPING_MODEL'], because use_shard looks up the node where the
+                  mapping table is read to take the lock of the mapping value there.
         """
         with self.assertRaisesMessage(ImproperlyConfigured, 'MAPPING_MODEL'):
             use_shard(self.shard, mapping_value=7).enable()
@@ -775,20 +825,107 @@ class UseShardTestCase(ShardingTestCase):
         Expected: Connection's acquire_advisory_lock_for_each_key to be called with the correct arguments.
         """
         env = use_shard(self.shard)
-        env.connection = connections[env.options]
         env.acquire_lock()
         mock_acquire_lock.assert_called_once_with(['shard_{}'.format(self.shard.id)], shared=True, xact=True)
 
     @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock_for_each_key')
     def test_release_lock(self, mock_release_lock):
         """
-        Case: Call use_shard.release_lock().
-        Expected: Connection's release_advisory_lock_for_each_key to be called with the correct arguments.
+        Case: Call use_shard.release_lock() on a use_shard that took the session-scoped lock of its shard.
+        Expected: The node connection's release_advisory_lock_for_each_key is called with the key of the shard, and the
+                  use_shard holds no locks of its own afterwards.
         """
         env = use_shard(self.shard)
-        env.connection = connections[env.options]
+        env._locks_taken_on_nodes = [
+            LocksTakenOnANode(connections['default'], ['shard_{}'.format(self.shard.id)], locks_are_xact=False)
+        ]
+
         env.release_lock()
+
         mock_release_lock.assert_called_once_with(['shard_{}'.format(self.shard.id)], shared=True)
+        self.assertEqual(env._locks_taken_on_nodes, [])
+
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock_for_each_key', autospec=True)
+    def test_release_lock_releases_the_locks_on_the_default_node_when_the_other_node_raises(self, mock_release_lock):
+        """
+        Case: Call use_shard.release_lock() on a use_shard that took a session-scoped lock on the default node and then
+              one on the other node, while releasing the lock on the other node raises OperationalError.
+        Expected: The OperationalError, after the lock on the default node is released too.
+        """
+
+        def raise_on_other_node(node_connection, lock_keys, shared=True):
+            if node_connection.alias == 'other':
+                raise OperationalError('The other node is down')
+
+        mock_release_lock.side_effect = raise_on_other_node
+        env = use_shard(self.shard)
+        env._locks_taken_on_nodes = [
+            LocksTakenOnANode(connections['default'], ['mapping_1'], locks_are_xact=False),
+            LocksTakenOnANode(connections['other'], ['shard_1'], locks_are_xact=False),
+        ]
+
+        with self.assertRaisesMessage(OperationalError, 'The other node is down'):
+            env.release_lock()
+
+        mock_release_lock.assert_any_call(connections['default'], ['mapping_1'], shared=True)
+
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock_for_each_key', autospec=True)
+    def test_release_lock_raises_the_error_of_the_first_node_when_every_node_raises(self, mock_release_lock):
+        """
+        Case: Call use_shard.release_lock() on a use_shard that took a session-scoped lock on the default node and then
+              one on the other node, while releasing the locks raises OperationalError on both nodes.
+        Expected: The OperationalError of the other node, whose lock is released first, after the release of the lock
+                  on the default node is tried too.
+        """
+
+        def raise_on_every_node(node_connection, lock_keys, shared=True):
+            raise OperationalError('The {} node is down'.format(node_connection.alias))
+
+        mock_release_lock.side_effect = raise_on_every_node
+        env = use_shard(self.shard)
+        env._locks_taken_on_nodes = [
+            LocksTakenOnANode(connections['default'], ['mapping_1'], locks_are_xact=False),
+            LocksTakenOnANode(connections['other'], ['shard_1'], locks_are_xact=False),
+        ]
+
+        with self.assertRaisesMessage(OperationalError, 'The other node is down'):
+            env.release_lock()
+
+        mock_release_lock.assert_any_call(connections['default'], ['mapping_1'], shared=True)
+
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock_for_each_key')
+    def test_release_lock_keeps_transaction_scoped_locks(self, mock_release_lock):
+        """
+        Case: Call use_shard.release_lock() on a use_shard that took the transaction-scoped lock of its shard.
+        Expected: No lock is released, because the transaction holds the lock until it ends.
+        """
+        env = use_shard(self.shard)
+        env._locks_taken_on_nodes = [
+            LocksTakenOnANode(connections['default'], ['shard_{}'.format(self.shard.id)], locks_are_xact=True)
+        ]
+
+        env.release_lock()
+
+        self.assertFalse(mock_release_lock.called)
+
+    def test_disable_makes_the_old_connection_active_when_releasing_the_locks_raises(self):
+        """
+        Case: Enter use_shard, and leave it while releasing its locks raises OperationalError, as it does when the node
+              dropped the connection.
+        Expected: The OperationalError, and the connection that was active before use_shard was entered is active
+                  again, so that the next code on this thread does not run in the shard. The use_shard is not entered
+                  anymore.
+        """
+        old_connection = get_active_connection()
+        env = use_shard(self.shard)
+        env.enable()
+
+        with mock.patch.object(env, 'release_lock', side_effect=OperationalError('The node is down')):
+            with self.assertRaisesMessage(OperationalError, 'The node is down'):
+                env.disable()
+
+        self.assertEqual(get_active_connection(), old_connection)
+        self.assertFalse(env._enabled)
 
     def test_multiple_disable(self):
         """
@@ -836,18 +973,15 @@ class UseShardForTestCase(ShardingTestCase):
         )
 
     @mock.patch('djanquiltdb.router.set_active_connection')
-    @mock.patch.object(use_shard_for, 'acquire_lock')
-    @mock.patch.object(use_shard_for, 'release_lock')
-    def test_use_shard_for(self, mock_release_lock, mock_acquire_lock, mock_set_active_connection):
+    def test_use_shard_for(self, mock_set_active_connection):
         """
         Case: Use use_shard_for with valid arguments. There are both an active and inactive schemas on the shard.
-        Expected: Successful usage of use_shard_for.
+        Expected: Successful usage of use_shard_for, with the options of the shard of the mapping value.
         """
         with use_shard_for(1) as env:
             mock_set_active_connection.assert_called_once_with(env.options)
 
-        self.assertEqual(mock_acquire_lock.call_count, 1)
-        self.assertEqual(mock_release_lock.call_count, 1)
+        self.assertEqual(env.options.shard_id, self.shard1.id)
 
     @mock.patch('djanquiltdb.router.set_active_connection')
     def test_use_shard_for_inactive_object(self, mock_set_active_connection):
@@ -875,20 +1009,13 @@ class UseShardForTestCase(ShardingTestCase):
         self.assertFalse(mock_set_active_connection.called)
 
     @mock.patch('djanquiltdb.router.set_active_connection')
-    @mock.patch.object(use_shard_for, 'acquire_lock')
-    @mock.patch.object(use_shard_for, 'release_lock')
-    def test_use_shard_for_inactive_object_include_inactive(
-        self, mock_release_lock, mock_acquire_lock, mock_set_active_connection
-    ):
+    def test_use_shard_for_inactive_object_include_inactive(self, mock_set_active_connection):
         """
         Case: Use use_shard_for with an inactive mapping object, but have active_only_schemas set to False.
         Expected: Successful usage of use_shard_for.
         """
         with use_shard_for(2, active_only_schemas=False) as env:
             mock_set_active_connection.assert_called_once_with(env.options)
-
-        self.assertEqual(mock_acquire_lock.call_count, 1)
-        self.assertEqual(mock_release_lock.call_count, 1)
 
     @mock.patch('djanquiltdb.router.set_active_connection')
     @mock.patch.object(use_shard_for, 'release_lock')
@@ -897,15 +1024,15 @@ class UseShardForTestCase(ShardingTestCase):
     ):
         """
         Case: Use use_shard_for with an active mapping object that is put in maintenance while use_shard_for waits for
-              its lock, as move_data_to_shard does while it holds the exclusive lock.
-        Expected: A StateException, after which the lock is released and the active connection is not changed.
+              the lock of the mapping value, as move_data_to_shard does while it holds the exclusive lock.
+        Expected: A StateException, after which the locks are released and the active connection is not changed.
         """
         env = use_shard_for(1)
 
-        def put_the_mapping_in_maintenance():
+        def put_the_mapping_in_maintenance(node_name, lock_keys):
             OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(state=State.MAINTENANCE)
 
-        with mock.patch.object(env, 'acquire_lock', side_effect=put_the_mapping_in_maintenance):
+        with mock.patch.object(env, 'take_locks_on_node', side_effect=put_the_mapping_in_maintenance):
             with self.assertRaises(StateException) as error:
                 env.enable()
 
@@ -919,42 +1046,83 @@ class UseShardForTestCase(ShardingTestCase):
     ):
         """
         Case: Use use_shard_for with active_only_schemas set to False and an active mapping object that is put in
-              maintenance while use_shard_for waits for its lock.
+              maintenance while use_shard_for waits for the lock of the mapping value.
         Expected: The shard is entered, because use_shard_for does not check the state of the mapping object when
                   active_only_schemas is False.
         """
         env = use_shard_for(1, active_only_schemas=False)
 
-        def put_the_mapping_in_maintenance():
+        def put_the_mapping_in_maintenance(node_name, lock_keys):
             OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(state=State.MAINTENANCE)
 
-        with mock.patch.object(env, 'acquire_lock', side_effect=put_the_mapping_in_maintenance):
+        with mock.patch.object(env, 'take_locks_on_node', side_effect=put_the_mapping_in_maintenance):
             env.enable()
 
         mock_set_active_connection.assert_called_once_with(env.options)
 
     @mock.patch('djanquiltdb.router.set_active_connection')
-    @mock.patch.object(use_shard_for, 'release_lock')
     def test_use_shard_for_shard_moved_while_waiting_for_the_lock_active_only_schemas_false(
-        self, mock_release_lock, mock_set_active_connection
+        self, mock_set_active_connection
     ):
         """
         Case: Use use_shard_for with active_only_schemas set to False and a mapping object in maintenance, whose shard
-              is moved to another node while use_shard_for waits for its lock.
-        Expected: A StateException, after which the lock is released and the active connection is not changed, because
-                  the options point to the node that the shard is on before the move.
+              is moved to another node while use_shard_for waits for the lock of the mapping value.
+        Expected: The shard is entered on the node that it is moved to, because use_shard_for reads the mapping value
+                  and its shard once it holds the lock of the mapping value.
         """
         env = use_shard_for(2, active_only_schemas=False)
 
-        def move_the_shard():
+        def move_the_shard(node_name, lock_keys):
             Shard.objects.filter(pk=self.shard1.pk).update(node_name='other')
 
-        with mock.patch.object(env, 'acquire_lock', side_effect=move_the_shard):
-            with self.assertRaisesMessage(StateException, 'on other|test_schema, which differs from the shard'):
+        with mock.patch.object(env, 'take_locks_on_node', side_effect=move_the_shard):
+            with mock.patch.object(env, 'try_to_take_lock_on_node', return_value=True) as mock_try_to_take_lock:
                 env.enable()
 
+        mock_try_to_take_lock.assert_called_once_with('other', 'shard_{}'.format(self.shard1.id))
+        mock_set_active_connection.assert_called_once_with(env.options)
+        self.assertEqual(env.options.node_name, 'other')
+
+    @mock.patch('djanquiltdb.router.set_active_connection')
+    @mock.patch.object(use_shard_for, 'release_lock')
+    @mock.patch.object(use_shard_for, 'try_to_take_lock_on_node', return_value=False)
+    def test_use_shard_for_while_a_move_command_holds_the_lock_of_the_shard(
+        self, mock_try_to_take_lock, mock_release_lock, mock_set_active_connection
+    ):
+        """
+        Case: Use use_shard_for while another session holds the exclusive lock of the shard, as a move command does.
+        Expected: A StateException with the state MAINTENANCE, after which the lock of the mapping value is released and
+                  the active connection is not changed.
+        """
+        with self.assertRaises(StateException) as error:
+            with use_shard_for(1):
+                pass
+
+        self.assertEqual(error.exception.state, State.MAINTENANCE)
         mock_release_lock.assert_called_once_with()
         self.assertFalse(mock_set_active_connection.called)
+
+    @mock.patch.object(use_shard_for, 'try_to_take_lock_on_node')
+    @mock.patch.object(use_shard_for, 'take_locks_on_node')
+    def test_use_shard_for_without_locks(self, mock_take_locks, mock_try_to_take_lock):
+        """
+        Case: Enter use_shard_for with lock set to False.
+        Expected: No locks are taken, and the shard of the mapping value is entered.
+        """
+        with use_shard_for(1, lock=False) as env:
+            self.assertEqual(env.options.shard_id, self.shard1.id)
+
+        self.assertFalse(mock_take_locks.called)
+        self.assertFalse(mock_try_to_take_lock.called)
+
+    @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard'})
+    def test_use_shard_for_without_a_mapping_model(self):
+        """
+        Case: Construct use_shard_for while QUILT_DB has no mapping model.
+        Expected: ImproperlyConfigured, when use_shard_for is constructed.
+        """
+        with self.assertRaisesMessage(ImproperlyConfigured, 'QUILT_DB["MAPPING_MODEL"]'):
+            use_shard_for(1)
 
     @mock.patch('djanquiltdb.router.set_active_connection')
     @mock.patch.object(use_shard, 'release_lock')
@@ -1022,37 +1190,24 @@ class UseShardForTestCase(ShardingTestCase):
             self.assertEqual(env.options.mapping_value, 1)
             self.assertEqual(env.options.kwargs['lock'], False)
 
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.try_to_acquire_shared_advisory_lock')
     @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.acquire_advisory_lock_for_each_key')
-    def test_acquire_lock(self, mock_acquire_lock):
+    def test_enable_takes_the_lock_of_the_mapping_value_and_tries_to_take_the_lock_of_the_shard(
+        self, mock_acquire_lock, mock_try_to_acquire_lock
+    ):
         """
-        Case: Call the acquire_lock method on a use_shard_for instance.
-        Expected: DatabaseWrapper.acquire_advisory_lock_for_each_key called once, with the lock key of the shard and the
-                  lock key of the mapping value.
+        Case: Enter use_shard_for inside the transaction of the test.
+        Expected: DatabaseWrapper.acquire_advisory_lock_for_each_key called once, with the lock key of the mapping
+                  value, and DatabaseWrapper.try_to_acquire_shared_advisory_lock called once, with the lock key of the
+                  shard, both transaction-scoped.
         """
-        env = use_shard_for(self.org_shard1.organization_id)
-        env.connection = connections[env.options]
-        env.acquire_lock()
+        with use_shard_for(self.org_shard1.organization_id):
+            pass
 
         mock_acquire_lock.assert_called_once_with(
-            ['shard_{}'.format(self.shard1.id), 'mapping_{}'.format(self.org_shard1.organization_id)],
-            shared=True,
-            xact=True,
+            ['mapping_{}'.format(self.org_shard1.organization_id)], shared=True, xact=True
         )
-
-    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.release_advisory_lock_for_each_key')
-    def test_release_lock(self, mock_release_lock):
-        """
-        Case: Call the release_lock method on a use_shard_for instance.
-        Expected: DatabaseWrapper.release_advisory_lock_for_each_key called once, with the lock key of the shard and the
-                  lock key of the mapping value.
-        """
-        env = use_shard_for(self.org_shard1.organization_id)
-        env.connection = connections[env.options]
-        env.release_lock()
-
-        mock_release_lock.assert_called_once_with(
-            ['shard_{}'.format(self.shard1.id), 'mapping_{}'.format(self.org_shard1.organization_id)], shared=True
-        )
+        mock_try_to_acquire_lock.assert_called_once_with('shard_{}'.format(self.shard1.id), xact=True)
 
 
 class UseShardInsideEnteredUseShardTestCase(ShardingTransactionTestCase):
@@ -1577,35 +1732,6 @@ class UseShardInsideEnteredUseShardTestCase(ShardingTransactionTestCase):
         self.assertIn('"example_shard"', statements[1])
         self.assertEqual(statements[2], 'SELECT pg_advisory_unlock_shared({});'.format(key))
 
-    def test_outermost_use_shard_for_reads_the_mapping_value_once(self):
-        """
-        Case: Enter and leave use_shard_for a mapping value while no use_shard is entered. The use_shard_for is
-              constructed before the statements are counted, because the constructor looks up the mapping value.
-        Expected: Three statements: the locks of the shard and of the mapping value in one statement, one read of the
-                  mapping value and its shard once the locks are held, and the releases of the locks in one statement.
-        """
-        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.shard.id))
-        mapping_key = LockCursorWrapperMixin.get_int_from_key('mapping_1')
-        env = use_shard_for(1)
-
-        with CaptureQueriesContext(connections['default']) as captured:
-            with env:
-                pass
-
-        statements = [query['sql'] for query in captured.captured_queries]
-
-        self.assertEqual(len(statements), 3)
-        self.assertEqual(
-            statements[0],
-            'SELECT pg_advisory_lock_shared({}), pg_advisory_lock_shared({});'.format(shard_key, mapping_key),
-        )
-        self.assertIn('"example_organizationshard"', statements[1])
-        self.assertIn('"example_shard"', statements[1])
-        self.assertEqual(
-            statements[2],
-            'SELECT pg_advisory_unlock_shared({}), pg_advisory_unlock_shared({});'.format(shard_key, mapping_key),
-        )
-
     def test_recursive_function_decorated_with_use_shard(self):
         """
         Case: Call a function that is decorated with one use_shard object for a shard, and that calls itself once.
@@ -1715,6 +1841,501 @@ class UseShardInsideEnteredUseShardTestCase(ShardingTransactionTestCase):
         self.assertTrue(self.lock_is_free('shard_{}'.format(self.shard.id)))
         self.assertTrue(self.lock_is_free('shard_{}'.format(self.other_shard.id)))
         self.assertEqual(get_active_connection(), active_connection)
+
+
+class UseShardForReadsTheMappingValueUnderItsLockTestCase(ShardingTransactionTestCase):
+    """
+    Each test has an active shard on the default node with the mapping value 1, an active shard on the other node with
+    the mapping value 2, and a second database session on each node, which takes and checks locks. The default node is
+    the primary node. The tests run outside a transaction, unless a test starts one.
+    """
+
+    def setUp(self):
+        super().setUp()
+
+        create_template_schema('default')
+        create_template_schema('other')
+        self.shard = Shard.objects.create(
+            alias='test_shard', schema_name='test_schema', node_name='default', state=State.ACTIVE
+        )
+        self.shard_on_other_node = Shard.objects.create(
+            alias='test_shard_on_other_node',
+            schema_name='test_other_node_schema',
+            node_name='other',
+            state=State.ACTIVE,
+        )
+        OrganizationShard.objects.create(organization_id=1, shard=self.shard, state=State.ACTIVE)
+        OrganizationShard.objects.create(organization_id=2, shard=self.shard_on_other_node, state=State.ACTIVE)
+
+        self.second_sessions = {}
+
+        for node_name in ('default', 'other'):
+            self.second_sessions[node_name] = DatabaseWrapper(connections[node_name].settings_dict, node_name)
+            self.addCleanup(self.second_sessions[node_name].close)
+
+    def lock_is_free(self, node_name, lock_key):
+        """
+        Returns whether the second session on ``node_name`` can take the lock exclusively. The second session releases
+        the lock right after it takes the lock.
+        """
+        key = LockCursorWrapperMixin.get_int_from_key(lock_key)
+
+        with self.second_sessions[node_name].cursor() as cursor:
+            cursor.execute('SELECT pg_try_advisory_lock(%s)', [key])
+            acquired = cursor.fetchone()[0]
+
+            if acquired:
+                cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
+
+        return acquired
+
+    def take_exclusive_lock_in_second_session(self, node_name, lock_key):
+        """
+        Takes the exclusive lock of ``lock_key`` in the second session on ``node_name``, as a move command takes it. The
+        second session releases the lock at the end of the test, unless the test releases it first.
+        """
+        key = LockCursorWrapperMixin.get_int_from_key(lock_key)
+
+        with self.second_sessions[node_name].cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_lock(%s)', [key])
+
+        self.addCleanup(self.release_exclusive_lock_in_second_session, node_name, lock_key)
+
+    def release_exclusive_lock_in_second_session(self, node_name, lock_key):
+        """
+        Releases the exclusive lock of ``lock_key`` in the second session on ``node_name``. Releasing a lock that the
+        session does not hold does nothing.
+        """
+        key = LockCursorWrapperMixin.get_int_from_key(lock_key)
+
+        with self.second_sessions[node_name].cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_unlock(%s)', [key])
+
+    def stop_waiting_for_locks_after_one_second(self, node_name):
+        """
+        Makes this session stop waiting for a lock on ``node_name`` after a second, with an OperationalError, so that a
+        test whose code waits for a lock fails instead of waiting forever.
+        """
+        with connections[node_name].cursor() as cursor:
+            cursor.execute("SET lock_timeout = '1s'")
+
+        self.addCleanup(self.wait_for_locks_without_timeout, node_name)
+
+    def wait_for_locks_without_timeout(self, node_name):
+        with connections[node_name].cursor() as cursor:
+            cursor.execute('RESET lock_timeout')
+
+    def wait_until_session_waits_for_advisory_lock(self, node_name):
+        """
+        Returns once a session on ``node_name`` waits for an advisory lock, or after five seconds.
+        """
+        with self.second_sessions[node_name].cursor() as cursor:
+            for _ in range(100):
+                cursor.execute(
+                    'SELECT count(*) FROM pg_locks WHERE locktype = %s AND NOT granted AND database = '
+                    '(SELECT oid FROM pg_database WHERE datname = current_database())',
+                    ['advisory'],
+                )
+                if cursor.fetchone()[0]:
+                    return
+                time.sleep(0.05)
+
+    def test_constructing_use_shard_for_runs_no_statements(self):
+        """
+        Case: Construct use_shard_for for a mapping value without entering it.
+        Expected: No statements run, because use_shard_for reads the mapping value when it is entered.
+        """
+        with CaptureQueriesContext(connections['default']) as captured:
+            use_shard_for(1)
+
+        self.assertEqual(captured.captured_queries, [])
+
+    def test_entering_use_shard_for_a_mapping_value_that_the_mapping_table_does_not_have_raises(self):
+        """
+        Case: Construct use_shard_for for a mapping value that the mapping table does not have, and enter it.
+        Expected: Entering raises OrganizationShard.DoesNotExist, and the lock of the mapping value is free afterwards.
+        """
+        context = use_shard_for(3)
+
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            context.enable()
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_3'))
+
+    def test_outermost_use_shard_for_reads_the_mapping_value_once(self):
+        """
+        Case: Construct, enter and leave use_shard_for a mapping value while no use_shard is entered.
+        Expected: Four statements: the lock of the mapping value, one read of the mapping value and its shard, an
+                  attempt to take the lock of the shard, and the releases of both locks in one statement.
+        """
+        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.shard.id))
+        mapping_key = LockCursorWrapperMixin.get_int_from_key('mapping_1')
+
+        with CaptureQueriesContext(connections['default']) as captured:
+            with use_shard_for(1):
+                pass
+
+        statements = [query['sql'] for query in captured.captured_queries]
+
+        self.assertEqual(len(statements), 4)
+        self.assertEqual(statements[0], 'SELECT pg_advisory_lock_shared({});'.format(mapping_key))
+        self.assertIn('"example_organizationshard"', statements[1])
+        self.assertIn('"example_shard"', statements[1])
+        self.assertEqual(statements[2], 'SELECT pg_try_advisory_lock_shared({});'.format(shard_key))
+        self.assertEqual(
+            statements[3],
+            'SELECT pg_advisory_unlock_shared({}), pg_advisory_unlock_shared({});'.format(shard_key, mapping_key),
+        )
+
+    def test_outermost_use_shard_for_reads_the_mapping_value_once_inside_a_transaction(self):
+        """
+        Case: Inside a transaction, construct, enter and leave use_shard_for a mapping value while no use_shard is
+              entered.
+        Expected: Three statements: the transaction-scoped lock of the mapping value, one read of the mapping value and
+                  its shard, and an attempt to take the transaction-scoped lock of the shard.
+        """
+        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.shard.id))
+        mapping_key = LockCursorWrapperMixin.get_int_from_key('mapping_1')
+
+        with transaction.atomic():
+            with CaptureQueriesContext(connections['default']) as captured:
+                with use_shard_for(1):
+                    pass
+
+        statements = [query['sql'] for query in captured.captured_queries]
+
+        self.assertEqual(len(statements), 3)
+        self.assertEqual(statements[0], 'SELECT pg_advisory_xact_lock_shared({});'.format(mapping_key))
+        self.assertIn('"example_organizationshard"', statements[1])
+        self.assertEqual(statements[2], 'SELECT pg_try_advisory_xact_lock_shared({});'.format(shard_key))
+
+    def copy_mapping_value_to_other_node(self, organization_id):
+        """
+        Copies the row of the mapping value ``organization_id`` and the row of its shard to the public schema of the
+        other node, as the replication of a project copies the mirrored tables.
+        """
+        mapping_object = OrganizationShard.objects.select_related('shard').get(organization_id=organization_id)
+        Shard.objects.using('other').bulk_create([copy.copy(mapping_object.shard)])
+        OrganizationShard.objects.using('other').bulk_create([copy.copy(mapping_object)])
+
+    def test_use_shard_for_locks_the_mapping_value_on_the_node_where_the_mapping_table_is_read(self):
+        """
+        Case: Enter use_shard_for the mapping value of the shard on the other node, while the mapping table is read on
+              the primary node.
+        Expected: While it is entered, the mapping value is locked on the primary node and not on the other node, and
+                  the shard is locked on the other node. Both locks are free once it is left.
+        """
+        shard_key = 'shard_{}'.format(self.shard_on_other_node.id)
+
+        with use_shard_for(2):
+            self.assertFalse(self.lock_is_free('default', 'mapping_2'))
+            self.assertTrue(self.lock_is_free('other', 'mapping_2'))
+            self.assertFalse(self.lock_is_free('other', shard_key))
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_2'))
+        self.assertTrue(self.lock_is_free('other', shard_key))
+
+    def test_use_shard_for_with_a_mapping_table_that_is_read_on_the_active_node_runs_no_statements_on_the_primary_node(
+        self,
+    ):
+        """
+        Case: The mapping model sets route_to_primary_db to False, and the other node has a copy of the mapping value 2
+              and of its shard. While the public schema of the other node is the active connection, enter and leave
+              use_shard_for the mapping value 2.
+        Expected: No statements run on the primary node. While use_shard_for is entered, the mapping value is locked on
+                  the other node and not on the primary node. The lock is free once it is left.
+        """
+        self.copy_mapping_value_to_other_node(2)
+
+        with mock.patch.object(OrganizationShard, 'route_to_primary_db', False):
+            with use_shard(node_name='other'):
+                with CaptureQueriesContext(connections['default']) as captured_on_primary_node:
+                    with use_shard_for(2):
+                        self.assertFalse(self.lock_is_free('other', 'mapping_2'))
+                        self.assertTrue(self.lock_is_free('default', 'mapping_2'))
+
+        self.assertEqual(captured_on_primary_node.captured_queries, [])
+        self.assertTrue(self.lock_is_free('other', 'mapping_2'))
+
+    def test_inner_use_shard_for_that_reads_on_another_node_relies_on_the_lock_of_the_outer_one(self):
+        """
+        Case: The mapping model sets route_to_primary_db to False, and the other node has a copy of the mapping value 2
+              and of its shard. While the primary node is the active connection, enter use_shard_for the mapping value
+              2, which reads the mapping table on the primary node and enters the shard on the other node. Inside it,
+              enter use_shard_for the mapping value 2 again, which reads the mapping table on the other node.
+        Expected: The inner use_shard_for takes no lock on the other node, because the outer one holds the lock of the
+                  mapping value on the primary node, and a move command takes that lock on every node.
+        """
+        self.copy_mapping_value_to_other_node(2)
+
+        with mock.patch.object(OrganizationShard, 'route_to_primary_db', False):
+            with use_shard_for(2):
+                with CaptureQueriesContext(connections['other']) as captured_on_other_node:
+                    with use_shard_for(2):
+                        self.assertTrue(self.lock_is_free('other', 'mapping_2'))
+
+        self.assertFalse(any('advisory' in query['sql'] for query in captured_on_other_node.captured_queries))
+
+    def test_acquire_and_release_the_exclusive_lock_of_a_mapping_value_on_every_node(self):
+        """
+        Case: Take the exclusive lock of the mapping value 1 on every node, as a move command does, and release it.
+        Expected: While it is held, the second session on each node cannot take the lock. Once it is released, the
+                  second session on each node can.
+        """
+        acquire_exclusive_lock_of_mapping_value_on_every_node(1)
+
+        self.assertFalse(self.lock_is_free('default', 'mapping_1'))
+        self.assertFalse(self.lock_is_free('other', 'mapping_1'))
+
+        release_exclusive_lock_of_mapping_value_on_every_node(1)
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+        self.assertTrue(self.lock_is_free('other', 'mapping_1'))
+
+    def test_acquiring_the_exclusive_lock_of_a_mapping_value_on_every_node_releases_it_when_a_node_raises(self):
+        """
+        Case: Take the exclusive lock of the mapping value 1 on every node, while taking it on the other node raises
+              OperationalError.
+        Expected: The OperationalError, and the lock of the mapping value is free on the default node, where it was
+                  taken before the other node raised.
+        """
+        acquire_advisory_lock = DatabaseWrapper.acquire_advisory_lock
+
+        def raise_on_other_node(database_wrapper, key, shared=True, xact=False, _cursor=None):
+            if database_wrapper.alias == 'other':
+                raise OperationalError('The other node is down')
+            acquire_advisory_lock(database_wrapper, key, shared=shared, xact=xact, _cursor=_cursor)
+
+        with mock.patch.object(DatabaseWrapper, 'acquire_advisory_lock', raise_on_other_node):
+            with self.assertRaisesMessage(OperationalError, 'The other node is down'):
+                acquire_exclusive_lock_of_mapping_value_on_every_node(1)
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+
+    def test_releasing_the_exclusive_lock_of_a_mapping_value_on_every_node_goes_on_past_a_node_that_raises(self):
+        """
+        Case: Take the exclusive lock of the mapping value 1 on every node, and release it, while releasing it on the
+              other node raises OperationalError.
+        Expected: The OperationalError, and the lock of the mapping value is free on the default node, which comes
+                  after the other node in the order of the release.
+        """
+        acquire_exclusive_lock_of_mapping_value_on_every_node(1)
+        # The lock on the other node stays, because releasing it raises below.
+        self.addCleanup(connections['other'].release_advisory_lock, key='mapping_1', shared=False)
+        release_advisory_lock = DatabaseWrapper.release_advisory_lock
+
+        def raise_on_other_node(database_wrapper, key, shared=True, _cursor=None):
+            if database_wrapper.alias == 'other':
+                raise OperationalError('The other node is down')
+            release_advisory_lock(database_wrapper, key, shared=shared, _cursor=_cursor)
+
+        with mock.patch.object(DatabaseWrapper, 'release_advisory_lock', raise_on_other_node):
+            with self.assertRaisesMessage(OperationalError, 'The other node is down'):
+                release_exclusive_lock_of_mapping_value_on_every_node(1)
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+
+    def test_releasing_the_exclusive_lock_of_a_mapping_value_on_every_node_raises_the_first_error(self):
+        """
+        Case: Take the exclusive lock of the mapping value 1 on every node, and release it, while releasing it raises
+              OperationalError on both nodes.
+        Expected: The OperationalError of the other node, which comes before the default node in the order of the
+                  release.
+        """
+        acquire_exclusive_lock_of_mapping_value_on_every_node(1)
+        # The locks stay, because releasing them raises below.
+        self.addCleanup(connections['default'].release_advisory_lock, key='mapping_1', shared=False)
+        self.addCleanup(connections['other'].release_advisory_lock, key='mapping_1', shared=False)
+
+        def raise_on_every_node(database_wrapper, key, shared=True, _cursor=None):
+            raise OperationalError('The {} node is down'.format(database_wrapper.alias))
+
+        with mock.patch.object(DatabaseWrapper, 'release_advisory_lock', raise_on_every_node):
+            with self.assertRaisesMessage(OperationalError, 'The other node is down'):
+                release_exclusive_lock_of_mapping_value_on_every_node(1)
+
+    def test_use_shard_with_a_mapping_value_locks_the_mapping_value_on_the_node_where_the_mapping_table_is_read(self):
+        """
+        Case: Enter use_shard with the shard on the other node and its mapping value, as the user proxy of the quilt
+              admin does, while the mapping table is read on the primary node.
+        Expected: While it is entered, the mapping value is locked on the primary node and not on the other node, and
+                  the shard is locked on the other node.
+        """
+        with use_shard(self.shard_on_other_node, mapping_value=2):
+            self.assertFalse(self.lock_is_free('default', 'mapping_2'))
+            self.assertTrue(self.lock_is_free('other', 'mapping_2'))
+            self.assertFalse(self.lock_is_free('other', 'shard_{}'.format(self.shard_on_other_node.id)))
+
+    def test_use_shard_with_a_node_a_schema_and_a_mapping_value_locks_the_mapping_value_and_checks_no_shard(self):
+        """
+        Case: Enter use_shard for the default node and the schema of the shard of the mapping value 1, with the mapping
+              value 1 and without a shard id.
+        Expected: The use_shard is entered without a check of the shard, because it has no shard id to compare the
+                  shard with. While it is entered, the mapping value is locked on the default node, and after it is
+                  left, the lock is free.
+        """
+        with mock.patch.object(use_shard, 'check_shard_after_locking') as mock_check:
+            with use_shard(node_name='default', schema_name=self.shard.schema_name, mapping_value=1):
+                self.assertFalse(self.lock_is_free('default', 'mapping_1'))
+
+        mock_check.assert_not_called()
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+
+    def test_use_shard_for_raises_while_a_move_command_holds_the_lock_of_the_shard(self):
+        """
+        Case: The second session on the other node holds the exclusive lock of the shard on that node, as
+              move_shard_to_node holds it before it locks the mapping values of the shard. Enter use_shard_for the
+              mapping value of that shard.
+        Expected: A StateException with the state MAINTENANCE, without waiting for the lock of the shard, and the lock
+                  of the mapping value is free afterwards.
+        """
+        self.take_exclusive_lock_in_second_session('other', 'shard_{}'.format(self.shard_on_other_node.id))
+        self.stop_waiting_for_locks_after_one_second('other')
+
+        with self.assertRaises(StateException) as error:
+            with use_shard_for(2):
+                pass
+
+        self.assertEqual(error.exception.state, State.MAINTENANCE)
+        self.assertTrue(self.lock_is_free('default', 'mapping_2'))
+
+    def test_use_shard_for_raises_while_a_move_command_waits_for_the_lock_of_the_shard(self):
+        """
+        Case: The second session on the default node holds the shared lock of the shard, as a long task does, and a
+              session in a thread waits for the exclusive lock of the shard, as move_shard_to_node does before it puts
+              the shard in maintenance. Enter use_shard_for the mapping value of that shard.
+        Expected: A StateException with the state MAINTENANCE, although the shard is still active, because PostgreSQL
+                  does not grant a shared lock without waiting while another session waits for the exclusive lock.
+        """
+        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.shard.id))
+
+        with self.second_sessions['default'].cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_lock_shared(%s)', [shard_key])
+
+        def wait_for_exclusive_lock_of_shard():
+            session = DatabaseWrapper(connections['default'].settings_dict, 'default')
+
+            try:
+                with session.cursor() as cursor:
+                    cursor.execute('SELECT pg_advisory_lock(%s)', [shard_key])
+                    cursor.execute('SELECT pg_advisory_unlock(%s)', [shard_key])
+            finally:
+                session.close()
+
+        thread = threading.Thread(target=wait_for_exclusive_lock_of_shard)
+        thread.start()
+        self.wait_until_session_waits_for_advisory_lock('default')
+
+        try:
+            with self.assertRaises(StateException) as error:
+                with use_shard_for(1):
+                    pass
+        finally:
+            with self.second_sessions['default'].cursor() as cursor:
+                cursor.execute('SELECT pg_advisory_unlock_shared(%s)', [shard_key])
+
+            thread.join(10)
+
+        self.assertEqual(error.exception.state, State.MAINTENANCE)
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+
+    def test_use_shard_for_raises_inside_a_transaction_while_a_move_command_holds_the_lock_of_the_shard(self):
+        """
+        Case: The second session on the default node holds the exclusive lock of the shard on that node, as
+              move_shard_to_node holds it before it locks the mapping values of the shard. Inside a transaction, enter
+              use_shard_for the mapping value of that shard.
+        Expected: A StateException with the state MAINTENANCE, without waiting for the lock of the shard.
+        """
+        self.take_exclusive_lock_in_second_session('default', 'shard_{}'.format(self.shard.id))
+        self.stop_waiting_for_locks_after_one_second('default')
+
+        with self.assertRaises(StateException) as error:
+            with transaction.atomic():
+                with use_shard_for(1):
+                    pass
+
+        self.assertEqual(error.exception.state, State.MAINTENANCE)
+
+    def test_use_shard_for_a_mapping_value_created_while_a_move_command_holds_the_lock_of_its_shard_raises(self):
+        """
+        Case: The second session on the default node holds the exclusive lock of the shard, and the shard is in
+              maintenance, as move_shard_to_node puts it before it locks the mapping values of the shard. Create a
+              mapping value of the shard, and enter use_shard_for that mapping value.
+        Expected: A StateException with the state MAINTENANCE, because use_shard_for reads the shard in maintenance.
+        """
+        self.take_exclusive_lock_in_second_session('default', 'shard_{}'.format(self.shard.id))
+        Shard.objects.filter(pk=self.shard.pk).update(state=State.MAINTENANCE)
+        # The flush at the end of the test reads the shards, and refuses a shard in maintenance.
+        self.addCleanup(Shard.objects.filter(pk=self.shard.pk).update, state=State.ACTIVE)
+        OrganizationShard.objects.create(organization_id=3, shard=self.shard, state=State.ACTIVE)
+        self.stop_waiting_for_locks_after_one_second('default')
+
+        with self.assertRaises(StateException) as error:
+            with use_shard_for(3):
+                pass
+
+        self.assertEqual(error.exception.state, State.MAINTENANCE)
+
+    def test_use_shard_for_that_waits_for_a_move_enters_the_shard_that_the_mapping_value_moved_to(self):
+        """
+        Case: The second session on the default node holds the exclusive lock of the mapping value 1, as
+              move_data_to_shard holds it. In a thread, enter use_shard_for that mapping value. Once the thread waits
+              for the lock, point the mapping value to the shard on the other node, and release the lock.
+        Expected: The thread enters the shard on the other node.
+        """
+        self.take_exclusive_lock_in_second_session('default', 'mapping_1')
+        entered = {}
+
+        def enter_shard_of_mapping_value():
+            try:
+                with use_shard_for(1) as context:
+                    entered['target'] = (context.options.node_name, context.options.schema_name)
+            except Exception as exception:
+                entered['target'] = exception
+            finally:
+                connections.close_all()
+
+        thread = threading.Thread(target=enter_shard_of_mapping_value)
+        thread.start()
+        self.wait_until_session_waits_for_advisory_lock('default')
+
+        OrganizationShard.objects.filter(organization_id=1).update(shard=self.shard_on_other_node)
+        self.release_exclusive_lock_in_second_session('default', 'mapping_1')
+        thread.join(10)
+
+        self.assertEqual(entered['target'], ('other', 'test_other_node_schema'))
+
+    def test_use_shard_inside_use_shard_for_of_its_shard_runs_no_statements(self):
+        """
+        Case: Enter use_shard_for the mapping value of the shard on the other node, and inside it, enter and leave
+              use_shard for that shard.
+        Expected: The inner use_shard runs no statements on either node, because use_shard_for holds the lock of the
+                  shard.
+        """
+        with use_shard_for(2):
+            with CaptureQueriesContext(connections['default']) as captured_on_primary_node:
+                with CaptureQueriesContext(connections['other']) as captured_on_other_node:
+                    with use_shard(self.shard_on_other_node):
+                        pass
+
+        self.assertEqual(captured_on_primary_node.captured_queries, [])
+        self.assertEqual(captured_on_other_node.captured_queries, [])
+
+    def test_use_of_the_options_inside_use_shard_for_runs_no_statements(self):
+        """
+        Case: Enter use_shard_for the mapping value of the shard on the other node, and inside it, enter the context
+              that use() of its options returns, as a sharded model method does.
+        Expected: No statements run on either node, because use_shard_for holds the lock of the mapping value on the
+                  primary node and the lock of the shard on the other node.
+        """
+        with use_shard_for(2) as context:
+            with CaptureQueriesContext(connections['default']) as captured_on_primary_node:
+                with CaptureQueriesContext(connections['other']) as captured_on_other_node:
+                    with context.options.use():
+                        pass
+
+        self.assertEqual(captured_on_primary_node.captured_queries, [])
+        self.assertEqual(captured_on_other_node.captured_queries, [])
 
 
 class GetShardForTestCase(ShardingTestCase):
@@ -2997,11 +3618,25 @@ class TransactionForNodesTestCase(OverrideMirroredRoutingMixin, ShardingTransact
         with transaction_for_nodes(nodes=['sina', 'rose', 'maria']):
             pass
 
-        self.assertFalse(mock_init.called)
+        mock_init.assert_called_once_with(using=None, savepoint=True, durable=True)
         self.assertEqual(mock_enter.call_count, 3)
         self.assertEqual(mock_exit.call_count, 3)
         self.assertCountEqual(enter_connections, ['sina', 'rose', 'maria'])
         self.assertCountEqual(exit_connections, ['sina', 'rose', 'maria'])
+
+    def test_a_node_that_fails_to_enter_leaves_the_nodes_before_it_outside_an_atomic_block(self):
+        """
+        Case: Inside an atomic block on the other node, enter transaction_for_nodes() for the default node and the other
+              node. It is durable, so entering it on the other node raises RuntimeError.
+        Expected: The RuntimeError, and the default node, which transaction_for_nodes() entered first, is not in an
+                  atomic block afterwards.
+        """
+        with transaction.atomic(using='other'):
+            with self.assertRaisesMessage(RuntimeError, 'A durable atomic block cannot be nested'):
+                with transaction_for_nodes(nodes=['default', 'other']):
+                    pass
+
+            self.assertFalse(connections['default'].in_atomic_block)
 
     def test_with_failure_during_write(self):
         """

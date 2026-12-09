@@ -1,6 +1,6 @@
 from enum import Enum
 
-__version__ = '4.7.0'
+__version__ = '4.7.1'
 
 
 default_app_config = 'djanquiltdb.apps.DjanQuiltDBConfig'
@@ -86,7 +86,7 @@ def single_node_unsharded(node):
 
 class State(object):
     """
-    Whether a shard may be routed to.
+    The states of a shard, which say whether the shard may be routed to.
 
     A shard is created in ``MAINTENANCE`` and is moved to ``ACTIVE`` once its schema is ready. Commands that move or
     purge data put a shard back into maintenance for the duration, and routing to it raises ``StateException`` while

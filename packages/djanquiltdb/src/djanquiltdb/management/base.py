@@ -17,7 +17,7 @@ from djanquiltdb.utils import (
 
 def shard_table_exists(node_name=DEFAULT_DB_ALIAS):
     """
-    Whether the public schema of the node has the table of the Shard model.
+    Returns whether the public schema of the node has the table of the Shard model.
     """
     return table_exists(connections[node_name], get_shard_class()._meta.db_table)
 

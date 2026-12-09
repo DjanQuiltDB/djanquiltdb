@@ -236,10 +236,13 @@ The lock of the shard
 The task enters its shard with ``use_shard()``, or with ``use_shard_for()`` for a mapping value. As a request does, the
 task holds the shared advisory lock of the shard, and of the mapping value, while it runs. ``move_data_to_shard`` and
 ``move_shard_to_node`` take the exclusive lock before they put the shard in maintenance, so these commands wait for the
-tasks that run in the shard. A task that starts while one of these commands holds the exclusive lock waits for that
-lock. Once the task holds the shared lock, the shard is read again. When the shard is in maintenance at that point, or
-has moved, ``StateException`` is raised, and the task is retried. A task of ``shared_task_for_node`` holds no lock,
-because a public schema has none. ``lock=False`` turns the lock off for a task that has to run while these commands run:
+tasks that run in the shard. A task of a shard that starts while one of these commands holds the exclusive lock waits
+for that lock, and once the task holds the shared lock, the shard is read again. ``StateException`` is raised when the
+shard is in maintenance at that point, or has moved. A task of a mapping value waits for the lock of the mapping value,
+and then reads the mapping value and its shard, once. ``StateException`` is raised when the shard is in maintenance, or
+when a command holds or waits for the lock of the shard, because the task does not wait for that lock. In each case,
+the task is retried. A task of ``shared_task_for_node`` holds no lock, because a public schema has none.
+``lock=False`` turns the lock off for a task that has to run while these commands run:
 
 .. code-block:: python
 

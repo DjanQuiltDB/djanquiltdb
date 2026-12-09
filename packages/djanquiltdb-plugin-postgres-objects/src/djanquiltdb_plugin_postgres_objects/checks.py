@@ -46,8 +46,8 @@ def _declarations(app_configs):
 
 def has_placement_decorator(declaration):
     """
-    Whether a placement decorator sets the ``router_hints`` of ``declaration``, or of a declaration that it subclasses,
-    rather than the default placement that ``install()`` gives ``DeclarativeObject``.
+    Returns whether a placement decorator sets the ``router_hints`` of ``declaration``, or of a declaration that it
+    subclasses, rather than the default placement that ``install()`` gives ``DeclarativeObject``.
     """
     return any('router_hints' in vars(cls) for cls in declaration.__mro__ if cls is not DeclarativeObject)
 

@@ -197,6 +197,116 @@ SELECT src_seq.oid, src_seq.relname, dest_seq.oid, dest_seq.relname, 'standalone
     pair.src_seq_name
 """
 
+
+def definition_without_schema_qualifiers(definition):
+    """
+    Return an SQL expression for the given definition text without the names of source_schema and dest_schema as
+    qualifiers. The definition of a schema's index renders a reference into its own schema unqualified or qualified,
+    depending on the search_path, and an expression of a shard cloned before 4.0.0 can still refer to the template's
+    functions. Without the qualifiers, an object and its copy in the other schema have the same definition text. The
+    longer schema name is removed first, so that removing the shorter one cannot cut into it. The text is only compared,
+    never run.
+    """
+    return (
+        f'replace(replace({definition},'
+        ' quote_ident(CASE WHEN length(source_schema) >= length(dest_schema) THEN source_schema ELSE dest_schema END)'
+        " || '.', ''),"
+        ' quote_ident(CASE WHEN length(source_schema) >= length(dest_schema) THEN dest_schema ELSE source_schema END)'
+        " || '.', '')"
+    )
+
+
+def pairs_by_definition_query(candidates_query):
+    """
+    Return a query that pairs each object of dest_schema with the object of source_schema that it is a copy of, for
+    objects that are paired by their definition rather than by their name. candidates_query(schema) returns a query for
+    the objects of the schema that the given SQL expression names, with the columns table_name, index_oid, name and
+    definition.
+
+    An object of dest_schema that has the name and the definition of an object of source_schema on the same table is
+    aligned already, so neither takes part in the pairing. The other objects pair up by table and definition. Objects
+    with the same definition on one table pair in the order of their names: their definitions are the same, so any
+    pairing gives the destination the names of the source. An object without a partner is not paired, and keeps its
+    name.
+    """
+    return f"""
+WITH src AS ({candidates_query('source_schema')}),
+  dest AS ({candidates_query('dest_schema')}),
+  src_left AS (
+    SELECT src.*, row_number() OVER (PARTITION BY src.table_name, src.definition ORDER BY src.name) AS position
+      FROM src
+      WHERE NOT EXISTS (
+        SELECT 1 FROM dest WHERE dest.table_name = src.table_name AND dest.name = src.name
+          AND dest.definition = src.definition
+      )
+  ),
+  dest_left AS (
+    SELECT dest.*, row_number() OVER (PARTITION BY dest.table_name, dest.definition ORDER BY dest.name) AS position
+      FROM dest
+      WHERE NOT EXISTS (
+        SELECT 1 FROM src WHERE src.table_name = dest.table_name AND src.name = dest.name
+          AND src.definition = dest.definition
+      )
+  )
+SELECT dest_left.table_name, dest_left.index_oid AS dest_index_oid, dest_left.name AS dest_name,
+    src_left.name AS src_name
+  FROM src_left
+  JOIN dest_left ON dest_left.table_name = src_left.table_name AND dest_left.definition = src_left.definition
+    AND dest_left.position = src_left.position
+"""
+
+
+def index_candidates_query(schema):
+    """
+    Return a query for the indexes of the tables in the schema that the given SQL expression names, except the indexes
+    of primary keys, unique constraints and exclusion constraints. The definition leaves out the name of the index, and
+    starts with UNIQUE for a unique index, so that a unique index and a plain index on the same columns do not pair.
+    """
+    definition = definition_without_schema_qualifiers(
+        "CASE WHEN idx.indisunique THEN 'UNIQUE ' ELSE '' END"
+        ' || substr(pg_catalog.pg_get_indexdef(idx.indexrelid, 0, true),'
+        " length(format('CREATE %sINDEX %I ON ', CASE WHEN idx.indisunique THEN 'UNIQUE ' ELSE '' END,"
+        ' idx_cls.relname)) + 1)'
+    )
+    return f"""
+    SELECT cls.relname AS table_name, idx_cls.oid AS index_oid, idx_cls.relname AS name, {definition} AS definition
+      FROM pg_catalog.pg_index idx
+      JOIN pg_catalog.pg_class idx_cls ON idx_cls.oid = idx.indexrelid
+      JOIN pg_catalog.pg_class cls ON cls.oid = idx.indrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = cls.relnamespace
+      WHERE nsp.nspname = {schema} AND cls.relkind IN ('r', 'p')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_constraint con
+            WHERE con.conindid = idx.indexrelid AND con.contype IN ('p', 'u', 'x')
+        )
+"""
+
+
+def unique_and_exclusion_constraint_candidates_query(schema):
+    """
+    Return a query for the unique and exclusion constraints of the tables in the schema that the given SQL expression
+    names. The definition is the constraint's own, which leaves out its name and its table.
+    """
+    definition = definition_without_schema_qualifiers('pg_catalog.pg_get_constraintdef(con.oid, true)')
+    return f"""
+    SELECT cls.relname AS table_name, con.conindid AS index_oid, con.conname AS name, {definition} AS definition
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = cls.relnamespace
+      WHERE nsp.nspname = {schema} AND cls.relkind IN ('r', 'p') AND con.contype IN ('u', 'x')
+"""
+
+
+# Pairs each index of a table in dest_schema, other than the index of a primary key, unique constraint or exclusion
+# constraint, with the index of the same table in source_schema that it is a copy of. See pairs_by_definition_query.
+TEMPLATE_INDEX_PAIRS_QUERY = pairs_by_definition_query(index_candidates_query)
+
+# Pairs each unique and exclusion constraint of a table in dest_schema with the constraint of the same table in
+# source_schema that it is a copy of. See pairs_by_definition_query.
+TEMPLATE_UNIQUE_AND_EXCLUSION_CONSTRAINT_PAIRS_QUERY = pairs_by_definition_query(
+    unique_and_exclusion_constraint_candidates_query
+)
+
 # Clone function is from the PostgreSQL wiki by Emanuel '3manuek'.
 # Adjusted to set the value of the created sequences to the same value as those we clone.
 clone_schema_function = f"""
@@ -304,14 +414,15 @@ BEGIN
 
   /* Now that the tables exist, make the copies created above match the source where they still differ from it, with
    * the statements from template_alignment_statements(). These make the serial sequences owned by their columns, give
-   * a reused sequence the source's persistence, and give the primary keys and identity sequences the names that LIKE
-   * did not keep. This runs before the expressions are rebound below, because an expression may refer to one of those
-   * objects by the source's name. If a source name is already in use in the destination,
-   * template_alignment_statements() raises an error that lists it.
+   * a reused sequence the source's persistence, and give the primary keys, identity sequences, indexes and unique and
+   * exclusion constraints the names that LIKE did not keep. This runs before the expressions are rebound below,
+   * because an expression may refer to one of those objects by the source's name. If a source name is already in use
+   * in the destination, template_alignment_statements() raises an error that lists it.
    *
    * Some of these statements point a serial column's default at the sequence created for this schema, which the
-   * rebinding below does again. They are kept, so that a new clone and an existing shard are aligned by the same code.
-   * They cost a few statements on tables that this transaction created, which no other transaction can have locked.
+   * rebinding below does again, and the rebinding drops and recreates the renamed indexes and constraints under the
+   * source's names. They are kept, so that a new clone and an existing shard are aligned by the same code. They cost a
+   * few statements on tables that this transaction created, which no other transaction can have locked.
    */
   FOREACH alignment_stmt_ IN ARRAY (public.template_alignment_statements(source_schema, dest_schema, false)).statements
   LOOP
@@ -929,9 +1040,11 @@ BEGIN
     ) settings_and_persistence;
 
   /* Give the destination's objects the names of their source objects. CREATE TABLE ... (LIKE ... INCLUDING ALL) in
-   * clone_schema names every object it copies along with a table, such as the primary key, after the new table. The
-   * source's objects keep the names they were created with, and a table that was renamed later keeps those old names.
-   * Each destination object below is renamed to the name of the source object it was copied from.
+   * clone_schema names every object it copies along with a table, such as the primary key or an index, after the new
+   * table and its columns. The source's objects keep the names they were created with, and a table that was renamed
+   * later keeps those old names. Each destination object below is renamed to the name of the source object it was
+   * copied from. clone_schema has kept the names of indexes, unique constraints and exclusion constraints since 4.0.0,
+   * so those of a shard cloned before then are named by PostgreSQL's rules.
    *
    * One table can have the name that another table's object needs, for example when a newer table was created under
    * a renamed table's old name. So every rename first moves the destination object to a placeholder name, and only
@@ -940,7 +1053,10 @@ BEGIN
    * like a plain one, since LIKE copies it as a plain table.
    *
    * Primary keys are renamed first. Renaming the constraint also renames its index, and a foreign key refers to the
-   * index itself, not to its name. Identity sequences come next, paired through TEMPLATE_SEQUENCE_PAIRS_QUERY.
+   * index itself, not to its name. Identity sequences come next, paired through TEMPLATE_SEQUENCE_PAIRS_QUERY. Then
+   * unique and exclusion constraints, which are renamed like primary keys, and last the other indexes. A table can have
+   * several of each, so they are paired by their definitions, through
+   * TEMPLATE_UNIQUE_AND_EXCLUSION_CONSTRAINT_PAIRS_QUERY and TEMPLATE_INDEX_PAIRS_QUERY.
    */
   SELECT coalesce(array_agg(rename.relation_oid ORDER BY rename.rename_order, rename.sort_name), ARRAY[]::oid[]),
       coalesce(array_agg(rename.current_name ORDER BY rename.rename_order, rename.sort_name), ARRAY[]::text[]),
@@ -973,12 +1089,27 @@ BEGIN
             dest_schema, 'clone_placeholder_' || pair.dest_seq_oid, pair.src_seq_name)
         FROM ({TEMPLATE_SEQUENCE_PAIRS_QUERY}) pair
         WHERE pair.sequence_role = 'identity' AND pair.dest_seq_name <> pair.src_seq_name
+      UNION ALL
+      SELECT 3, pair.dest_name::text, pair.dest_index_oid, pair.dest_name::text, pair.src_name::text,
+          format('ALTER TABLE %I.%I RENAME CONSTRAINT %I TO %I',
+            dest_schema, pair.table_name, pair.dest_name, 'clone_placeholder_' || pair.dest_index_oid),
+          format('ALTER TABLE %I.%I RENAME CONSTRAINT %I TO %I',
+            dest_schema, pair.table_name, 'clone_placeholder_' || pair.dest_index_oid, pair.src_name)
+        FROM ({TEMPLATE_UNIQUE_AND_EXCLUSION_CONSTRAINT_PAIRS_QUERY}) pair
+      UNION ALL
+      SELECT 4, pair.dest_name::text, pair.dest_index_oid, pair.dest_name::text, pair.src_name::text,
+          format('ALTER INDEX %I.%I RENAME TO %I',
+            dest_schema, pair.dest_name, 'clone_placeholder_' || pair.dest_index_oid),
+          format('ALTER INDEX %I.%I RENAME TO %I',
+            dest_schema, 'clone_placeholder_' || pair.dest_index_oid, pair.src_name)
+        FROM ({TEMPLATE_INDEX_PAIRS_QUERY}) pair
     ) rename;
 
   /* A destination object cannot be renamed to a source name that another relation in the destination already has.
-   * The placeholder renames only free up the names of the relations renamed here. A primary key also cannot be renamed
-   * to the name of another constraint on its table. A rename that is left out keeps its relation under its current
-   * name, which can block another rename in turn, so the renames are checked again until none is blocked.
+   * The placeholder renames only free up the names of the relations renamed here. A primary key, unique constraint or
+   * exclusion constraint also cannot be renamed to the name of another constraint on its table, unless that constraint
+   * is renamed here as well. A rename that is left out keeps its relation under its current name, which can block
+   * another rename in turn, so the renames are checked again until none is blocked.
    */
   renames_kept_ := array_fill(true, ARRAY[cardinality(rename_relation_oids_)]);
   clashes := ARRAY[]::text[];
@@ -999,11 +1130,19 @@ BEGIN
                 WHERE kept_rename.kept
             )
       ) OR EXISTS (
-        /* A primary key's rename is identified by the OID of its index, and the index gives its table. */
-        SELECT 1 FROM pg_catalog.pg_index renamed_idx
-          JOIN pg_catalog.pg_constraint taken_con ON taken_con.conrelid = renamed_idx.indrelid
-          WHERE renamed_idx.indexrelid = rename.relation_oid AND taken_con.conname = rename.target_name
-            AND taken_con.conindid IS DISTINCT FROM rename.relation_oid
+        /* A constraint's rename is identified by the OID of its index, and the constraint gives its table. The rename
+         * of an index that backs no constraint, or of a sequence, finds no constraint here. A foreign key refers to
+         * the index of the key it references, so only the constraints that own their index count.
+         */
+        SELECT 1 FROM pg_catalog.pg_constraint renamed_con
+          JOIN pg_catalog.pg_constraint taken_con ON taken_con.conrelid = renamed_con.conrelid
+          WHERE renamed_con.conindid = rename.relation_oid AND renamed_con.contype IN ('p', 'u', 'x')
+            AND taken_con.conname = rename.target_name AND taken_con.oid <> renamed_con.oid
+            AND NOT (taken_con.contype IN ('p', 'u', 'x') AND taken_con.conindid IN (
+              SELECT kept_rename.relation_oid
+                FROM unnest(rename_relation_oids_, renames_kept_) AS kept_rename(relation_oid, kept)
+                WHERE kept_rename.kept
+            ))
       ));
     EXIT WHEN cardinality(blocked_rename_positions_) = 0;
     clashes := clashes || blocked_rename_clashes_;
@@ -1174,10 +1313,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     def entered_use_shards_hold_locks(self, lock_keys, *, only_if_the_state_was_checked):
         """
-        Whether this connection holds every one of ``lock_keys`` for a use_shard that took them before it checked its
-        shard: for the session, while the use_shard contexts that took them are entered, or for the transaction, until
-        it ends. When ``only_if_the_state_was_checked`` is True, only the locks of a use_shard that also checked that
-        its shard is active count. Returns False when ``lock_keys`` is empty.
+        Returns whether this connection holds every one of ``lock_keys`` for a use_shard that took them before it
+        checked its shard: for the session, while the use_shard contexts that took them are entered, or for the
+        transaction, until it ends. When ``only_if_the_state_was_checked`` is True, only the locks of a use_shard that
+        also checked that its shard is active count. Returns False when ``lock_keys`` is empty.
 
         The move commands take the exclusive lock of a shard before they change the shard, so these locks keep the move
         commands of other sessions from changing it. PostgreSQL gives this session the exclusive lock while it holds
@@ -1842,6 +1981,14 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """
         self._get_lock_cursor().release_advisory_lock_for_each_key(keys, shared=shared)
 
+    def try_to_acquire_shared_advisory_lock(self, key, xact=False):
+        """
+        Sets a shared advisory lock on ``key``, session-scoped or transaction-scoped, unless another session holds or
+        waits for the exclusive lock of ``key``, and returns whether it set the lock. Like acquire_advisory_lock, this
+        method uses a cursor that does not set the search_path.
+        """
+        return self._get_lock_cursor().try_to_acquire_shared_advisory_lock(key, xact=xact)
+
     def _get_lock_cursor(self):
         """
         Returns a cursor for the advisory lock statements. Like _cursor(), this method closes the connection when errors
@@ -2065,17 +2212,3 @@ class ShardDatabaseWrapper(DatabaseWrapper):
     def alias(self, value):
         if value != self._main_connection.alias:
             raise ValueError('The alias is managed by the main connection and cannot be changed.')
-
-    def acquire_locks(self, shared=True):
-        lock_keys = self.shard_options.lock_keys
-
-        if lock_keys:
-            # Inside a transaction the locks are transaction-scoped, so the rollback a failure inside the context
-            # forces releases them; see LockCursorWrapperMixin._lock for the rationale.
-            self.acquire_advisory_lock_for_each_key(lock_keys, shared=shared, xact=self.in_atomic_block)
-
-    def release_locks(self, shared=True):
-        lock_keys = self.shard_options.lock_keys
-
-        if lock_keys:
-            self.release_advisory_lock_for_each_key(lock_keys, shared=shared)

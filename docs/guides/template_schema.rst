@@ -52,8 +52,9 @@ Change the template schema through migrations, so that every shard gets the same
 template schema with a data migration, or with ``loaddata`` and the name of the template schema (see
 :doc:`/guides/fixtures`); a shard created afterwards gets a copy of them.
 
-Shards that were cloned with a version before 4.1.0 can differ from the template schema in their sequences.
-``align_shards_with_template`` makes them match it (see :doc:`/operations/align_shards_with_template`).
+Shards that were cloned with a version before 4.1.0 can differ from the template schema in their sequences, and shards
+cloned before 4.0.0 also in the names of their indexes and constraints. ``align_shards_with_template`` makes them match
+it (see :doc:`/operations/align_shards_with_template`).
 
 
 .. _cloning_limitations:

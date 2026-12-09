@@ -1,3 +1,26 @@
+v 4.7.1 (2026-12-09)
+--------------------
+Altered:
+ * Fixed ``use_shard_for()`` reading the mapping value twice per entry.
+ * Fixed ``use_shard_for()`` raising ``DoesNotExist`` for an unknown mapping value on construction instead of upon
+   entry.
+ * Fixed ``use_shard_for()`` waiting and potentially deadlocking when a move command holds or waits for the lock of the
+   shard, instead of waiting for the lock.
+ * Fixed ``use_shard_for()`` taking the lock of a mapping value on the primary node regardless of routing configuration.
+ * Fixed ``transaction_for_nodes()`` leaving nodes inside an atomic block when a later node fails to enter.
+ * Fixed ``use_shard()`` leaving the shard as the active connection of the thread when releasing its locks raises.
+ * Fixed ``use_shard_for()`` taking another lock than the move commands for another spelling of the same mapping
+   value.
+ * Fixed ``use_shard_for()`` waiting for ``move_shard_to_node`` raising ``StateException`` instead of entering the shard
+   on its new node.
+ * Fixed a nested ``transaction.atomic()`` on a shard of another node than ``PRIMARY_DB_ALIAS`` raising
+   ``AttributeError``, and ``atomic()`` on such a shard ignoring its ``savepoint`` and ``durable`` arguments.
+ * Fixed ``align_shards_with_template`` leaving the indexes, unique constraints and exclusion constraints of a shard
+   cloned before 4.0.0 under the names that PostgreSQL gave them instead of the template's names.
+ * Fixed a function decorated with ``@transaction.atomic`` never opening its transaction on ``PRIMARY_DB_ALIAS``, so
+   that a nested ``transaction.atomic()`` in it on a shard of another node committed its writes on the primary node
+   when it exited, also when the function rolled back later.
+
 v 4.7.0 (2026-11-12)
 --------------------
 Added:

@@ -14,9 +14,12 @@ Command usage
 
 Steps
 -----
-1. Acquire an exclusive advisory lock on the shard (and on each of its mapping objects, if a mapping model is
-   configured), and put them into MAINTENANCE. The exclusive lock waits for in-flight requests, which hold shared
-   locks for the length of their transactions, and blocks new ones.
+1. Acquire an exclusive advisory lock on the shard, on the node of the shard, and put the shard into MAINTENANCE. Then,
+   if a mapping model is configured, acquire an exclusive advisory lock on each of its mapping objects, on every node,
+   and put them into MAINTENANCE. A request takes the shared lock of its mapping value on the node where the mapping
+   table is read (the primary node unless :ref:`route_to_primary_db <route_to_primary_db>` is set to False), so every
+   node has to be reachable. The exclusive locks wait for in-flight requests, which hold shared locks for the length of
+   their transactions, and block new ones.
 
 2. Inside one transaction spanning both nodes: create the schema on the target node by cloning its template, copy
    every table's rows over, retarget relations that point at PUBLIC models (whose ids may differ per node), move every
@@ -25,7 +28,12 @@ Steps
 
 3. On success, point the shard's registry row at the target node and restore the shard and mapping objects to their
    previous state. On failure the transaction rolls back, the states are restored, and the command can simply be run
-   again - including when the failure happened while entering maintenance.
+   again - including when the failure happened while entering maintenance. The locks are released once the shard is
+   restored, so a ``use_shard_for()`` that waits for the lock of its mapping value enters the shard on the node where
+   it is after the move, whether the move succeeded or failed. ``UseShardMiddleware`` and a task of a shard enter the
+   shard with ``use_shard()``, which waits for the lock of the shard instead. Once it holds the lock, it reads the shard
+   again, and raises ``StateException`` when the move succeeded, because the shard is then on another node than the one
+   that it was given.
 
 What is left behind
 -------------------
