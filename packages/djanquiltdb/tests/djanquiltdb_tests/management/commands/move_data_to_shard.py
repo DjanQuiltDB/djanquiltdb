@@ -40,6 +40,15 @@ from example.models import (
 )
 
 
+class MoveCommandDeletingWithOnlyCollector(MoveCommand):
+    """
+    A subclass of move_data_to_shard whose delete_data calls the delete_data of the command with only the collector.
+    """
+
+    def delete_data(self, collector, pk_set):
+        super().delete_data(collector)
+
+
 class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
     def setUp(self):
         super().setUp()
@@ -231,12 +240,13 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
         with use_shard(shard, active_only_schemas=False, lock=False):
             return Organization.objects.filter(pk=self.organization.pk).exists()
 
-    def move_with_a_plugin_that_records_its_hooks(self, options):
+    def move_with_a_plugin_that_records_its_hooks(self, options, command='move_data_to_shard'):
         """
-        Moves the organization while a plugin is installed whose hooks record when they run. Each record has the name
-        of the hook, whether a transaction is open, whether the organization is in the target shard and in the source
-        shard, and the primary keys of the moved organizations that the hook received. post_collect receives the
-        collected rows, and the other hooks receive their primary keys, so both are recorded as primary keys.
+        Moves the organization with the command while a plugin is installed whose hooks record when they run. Each
+        record has the name of the hook, whether a transaction is open, whether the organization is in the target shard
+        and in the source shard, and the primary keys of the moved organizations that the hook received. post_collect
+        receives the collected rows, and the other hooks receive their primary keys, so both are recorded as primary
+        keys.
         """
         calls = []
 
@@ -259,7 +269,7 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
         )
 
         with plugin_installed(plugin):
-            call_command('move_data_to_shard', *map(str, options))
+            call_command(command, *map(str, options))
 
         return calls
 
@@ -305,17 +315,106 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
             ],
         )
 
-    def move_with_a_plugin_that_leaves_out(self, model, options):
+    def test_the_delete_hooks_of_a_plugin_run_when_a_subclass_deletes_with_only_the_collector(self):
         """
-        Moves the organization while a plugin is installed whose post_collect hook removes every collected row of the
-        model.
+        Case: The organization is moved with a subclass of the command whose delete_data calls the delete_data of the
+              command with only the collector, while a plugin has every hook of move_data_to_shard.
+        Expected: The organization is deleted from the source shard, and pre_delete and post_delete run around the
+                  delete with the primary keys of the copied rows.
+        """
+        moved = [self.organization.pk]
+
+        self.assertEqual(
+            self.move_with_a_plugin_that_records_its_hooks(
+                self.options, command=MoveCommandDeletingWithOnlyCollector()
+            ),
+            [
+                ('post_collect', False, False, True, moved),
+                ('enter move_context', True, False, True, None),
+                ('pre_copy', True, False, True, moved),
+                ('post_copy', True, True, True, moved),
+                ('pre_delete', True, True, True, moved),
+                ('post_delete', True, True, False, moved),
+                ('exit move_context', True, True, False, None),
+            ],
+        )
+
+    def test_the_delete_hooks_receive_the_copied_rows_that_django_does_not_collect_when_a_subclass_omits_pk_set(self):
+        """
+        Case: The organization has a Note, which the simple collector finds through its foreign key and Django's
+              collector does not. The organization is moved with a subclass of the command whose delete_data calls the
+              delete_data of the command with only Django's collector, while a plugin records the primary keys of the
+              Notes that pre_delete and post_delete receive.
+        Expected: pre_delete and post_delete receive the primary key of the copied Note.
+        """
+        with use_shard(self.source_shard):
+            note = Note.objects.create(organization=self.organization, text='copied')
+
+        received = []
+        plugin = SimpleNamespace(
+            move_data_to_shard=SimpleNamespace(
+                pre_delete=lambda command, pk_set: received.append(('pre_delete', list(pk_set.get(Note, [])))),
+                post_delete=lambda command, pk_set: received.append(('post_delete', list(pk_set.get(Note, [])))),
+            )
+        )
+
+        with plugin_installed(plugin):
+            call_command(MoveCommandDeletingWithOnlyCollector(), *map(str, self.options))
+
+        self.assertEqual(received, [('pre_delete', [note.pk]), ('post_delete', [note.pk])])
+
+    def test_delete_data_without_pk_set_raises_when_the_command_copied_nothing(self):
+        """
+        Case: delete_data is called with only a collector on a command that has not moved anything.
+        Expected: A TypeError is raised, and the organization stays in the source shard.
+        """
+        command = MoveCommand()
+        command.source_shard = self.source_shard
+        command.quiet = True
+
+        with use_shard(self.source_shard):
+            collector = SimpleCollector(connection=connection)
+            collector.collect([Organization.objects.get(pk=self.organization.pk)])
+
+        with self.assertRaises(TypeError):
+            command.delete_data(collector)
+
+        self.assertTrue(self.organization_is_in(self.source_shard))
+
+    def test_a_row_that_a_hook_leaves_out_is_not_deleted_when_a_subclass_omits_pk_set(self):
+        """
+        Case: The organization has a Report, which Django's collector finds through its foreign key with
+              on_delete=CASCADE. The organization is moved with a subclass of the command whose delete_data calls the
+              delete_data of the command with only Django's collector, while a plugin's post_collect hook removes the
+              Report from the collected rows.
+        Expected: The move fails with an IntegrityError and changes nothing: the Report is not deleted although
+                  Django's collector found it, because it was not copied.
+        """
+        with use_shard(self.source_shard):
+            Report.objects.create(organization=self.organization, title='Puzzles')
+
+        with self.assertRaises(IntegrityError):
+            self.move_with_a_plugin_that_leaves_out(
+                Report, self.options, command=MoveCommandDeletingWithOnlyCollector()
+            )
+
+        self.assertFalse(self.organization_is_in(self.target_shard))
+        self.assertTrue(self.organization_is_in(self.source_shard))
+
+        with use_shard(self.source_shard):
+            self.assertEqual(list(Report.objects.values_list('title', flat=True)), ['Puzzles'])
+
+    def move_with_a_plugin_that_leaves_out(self, model, options, command='move_data_to_shard'):
+        """
+        Moves the organization with the command while a plugin is installed whose post_collect hook removes every
+        collected row of the model.
         """
         plugin = SimpleNamespace(
             move_data_to_shard=SimpleNamespace(post_collect=lambda command, data: data[model].clear())
         )
 
         with plugin_installed(plugin):
-            call_command('move_data_to_shard', *map(str, options))
+            call_command(command, *map(str, options))
 
     def notes_in(self, shard):
         with use_shard(shard, active_only_schemas=False, lock=False):
