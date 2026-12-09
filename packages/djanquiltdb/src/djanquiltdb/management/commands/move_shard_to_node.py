@@ -323,12 +323,12 @@ class Command(BaseCommand):
         for index, field_name in enumerate(model._meta.unique_together[0]):
             field = model._meta._forward_fields_map[field_name]
             if field.is_relation:
-                related_nat_keys_value = self.source_data[field.related_model].get(nat_keys_value[index])
+                related_nat_keys_value = self.look_up_source_natural_key(field.related_model, nat_keys_value[index])
                 new_nat_keys_value = list(nat_keys_value)
                 new_nat_keys_value[index] = self.get_mapped_value(field.related_model, related_nat_keys_value)
                 nat_keys_value = tuple(new_nat_keys_value)
 
-        mapped_value = self.target_data[model].get(nat_keys_value)
+        mapped_value = self.look_up_target_primary_key(model, nat_keys_value)
 
         # If the target data does not contain the natural keys, then the object does not exist on the target node.
         # If we are allowed to copy it, we do so here (and call for it's retargeting) and add it to the target_data
@@ -408,6 +408,102 @@ class Command(BaseCommand):
             for key_field in key_fields:
                 setattr(source_object, key_field.attname, None)
 
+    def read_source_natural_keys(self, model, primary_keys):
+        """
+        Reads the natural key of each row of a public model whose primary key is in primary_keys from the source node,
+        in one query, into source_data. A primary key that source_data has already is not read again. A primary key
+        without a row on the source node gets None.
+        """
+        natural_keys_by_primary_key = self.source_data.setdefault(model, {})
+        unread_primary_keys = [key for key in primary_keys if key not in natural_keys_by_primary_key]
+
+        if not unread_primary_keys:
+            return
+
+        natural_keys_by_primary_key.update(dict.fromkeys(unread_primary_keys))
+
+        with self.source_shard.use(active_only_schemas=False, lock=False):
+            rows = model.objects.filter(pk__in=unread_primary_keys).values_list('pk', *model._meta.unique_together[0])
+
+            for primary_key, *natural_key in rows:
+                natural_keys_by_primary_key[primary_key] = tuple(natural_key)
+
+    def read_target_primary_keys(self, model, natural_keys):
+        """
+        Reads the primary key of each row of a public model whose natural key is in natural_keys from the target node,
+        in one query, into target_data. A natural key that target_data has already is not read again. A natural key
+        without a row on the target node gets None. A natural key that has a foreign key holds the primary key of the
+        row on the target node that the foreign key refers to.
+        """
+        primary_keys_by_natural_key = self.target_data.setdefault(model, {})
+        unread_natural_keys = [key for key in natural_keys if key not in primary_keys_by_natural_key]
+
+        if not unread_natural_keys:
+            return
+
+        primary_keys_by_natural_key.update(dict.fromkeys(unread_natural_keys))
+        natural_key_field_names = model._meta.unique_together[0]
+
+        if len(natural_key_field_names) == 1:
+            condition = models.Q(**{f'{natural_key_field_names[0]}__in': [key[0] for key in unread_natural_keys]})
+
+            # An __in lookup leaves out None, so a natural key that is NULL needs a condition of its own.
+            if (None,) in unread_natural_keys:
+                condition |= models.Q(**{f'{natural_key_field_names[0]}__isnull': True})
+        else:
+            condition = models.Q()
+
+            for key in unread_natural_keys:
+                condition |= models.Q(**dict(zip(natural_key_field_names, key)))
+
+        with self.target_shard_options.use():
+            for primary_key, *natural_key in model.objects.filter(condition).values_list(
+                'pk', *natural_key_field_names
+            ):
+                primary_keys_by_natural_key[tuple(natural_key)] = primary_key
+
+    def look_up_source_natural_key(self, model, primary_key):
+        """
+        Returns the natural key of the row of a public model with the primary key on the source node, or None when the
+        source node has no such row.
+        """
+        self.read_source_natural_keys(model, [primary_key])
+        return self.source_data[model][primary_key]
+
+    def look_up_target_primary_key(self, model, natural_key):
+        """
+        Returns the primary key of the row of a public model with the natural key on the target node, or None when the
+        target node has no such row.
+        """
+        self.read_target_primary_keys(model, [natural_key])
+        return self.target_data[model][natural_key]
+
+    def read_keys_of_public_rows_that_batch_refers_to(self, model, objects):
+        """
+        Reads the keys that _check_relations needs for a batch of rows of the model: the natural keys of the public rows
+        that their foreign keys refer to, from the source node, and the primary keys of the rows with those natural keys
+        on the target node. It reads them with one query per public model and node, so that _check_relations does not
+        need a query per row. A natural key that has a foreign key is left to _check_relations, because it has to be
+        translated to the target node first.
+        """
+        primary_keys_by_related_model = defaultdict(set)
+
+        for field_name, field_data in self.field_definitions[model].items():
+            primary_keys_by_related_model[field_data['related_model']].update(
+                getattr(obj, field_name) for obj in objects if getattr(obj, field_name)
+            )
+
+        for related_model, primary_keys in primary_keys_by_related_model.items():
+            self.read_source_natural_keys(related_model, primary_keys)
+
+            natural_key_field_names = related_model._meta.unique_together[0]
+            if any(related_model._meta._forward_fields_map[name].is_relation for name in natural_key_field_names):
+                continue
+
+            natural_keys = {self.source_data[related_model][key] for key in primary_keys}
+            natural_keys.discard(None)
+            self.read_target_primary_keys(related_model, natural_keys)
+
     def _check_relations(self, model, object):
         """
         For the given object, loop over each relation field and fetch the related objects that matches on the target
@@ -429,7 +525,7 @@ class Command(BaseCommand):
                 )
                 continue
 
-            nat_keys_value = self.source_data[related_model].get(object_field_value)
+            nat_keys_value = self.look_up_source_natural_key(related_model, object_field_value)
             if not nat_keys_value and not model._meta.get_field(field_name).db_constraint:
                 # A foreign key without a database constraint, such as the snapshot of a foreign key in an event of
                 # django-pghistory, can outlive the row that it refers to. Neither node has a row to retarget it to, so
@@ -472,21 +568,20 @@ class Command(BaseCommand):
         """
         Retargeting of foreign keys from sharded data to public data goes as follows:
         1)  Gather a list of models that have relation fields to public models.
-        2)  Walk through each of these models:
-            3)  Keep a list of relation fields and note down the natural key names for the related models
-            4)  For each of these relations:
-                5)  Gather all objects belonging to the related (public) model from the source node
-                    This is saved in `source_data` and is a set with key: id and value: natural key values
-                6)  Gather all objects belonging to the related (public) model from the target node
-                    This is saved in `target_data` with reverse mapping. So they key is the natural-key values,
-                    and the values are the ids
-        7) Walk through sharded models again
-            8)  For each of their objects on the target node:
-                9) Read the related id
-                10) Lookup the natural keys via the `source_data` dict
-                11A) Lookup the new id on the target node by looking up the natural keys in the `target_node` dict
-                11B) If it does not exist on the target node, copy it and go back to step 9 for that object.
-                12) Write the new id to the object and save the model.
+        2)  For each of these models, note down its relation fields and the natural key names of the related models.
+        3)  Walk through the sharded models, in batches of their objects on the target node:
+            4)  Read the natural keys of the public rows that the batch refers to from the source node. This is saved in
+                `source_data`, with key: id and value: natural key values. Read the ids of the rows with those natural
+                keys from the target node. This is saved in `target_data` with reverse mapping, so the key is the
+                natural-key values, and the value is the id. Only the rows that the batch refers to are read.
+            5)  For each object of the batch:
+                6) Read the related id
+                7) Look up the natural keys in `source_data`
+                8A) Look up the new id on the target node in `target_data`
+                8B) If it does not exist on the target node, copy it and go back to step 6 for that object.
+                9) Write the new id to the object and save the model.
+            A key that `source_data` or `target_data` does not have yet, such as a key of a copied public row, is read
+            with a query of its own.
 
         You might reason: Why not just loop over the moved objects and use .get_natural_keys() and
         .by.natural.keys() to translate them one by one?
@@ -523,8 +618,8 @@ class Command(BaseCommand):
             widgets=[progressbar.RotatingMarker(), ' Retargeting relations;', progressbar.Timer()],
         )
 
-        # Build the source_data and target_data dicts. We also do this for public models, as might create new entries
-        # that need to relate to other public models as well
+        # Note down the relation fields of each model. Public models are included, because a public row that is copied
+        # to the target node can relate to other public models as well.
         for model in sharded_models + public_models:
             self.field_definitions[model] = {}
             fields = list(
@@ -541,18 +636,6 @@ class Command(BaseCommand):
                     'natural_keys': natural_keys[0],
                     'related_model': related_model,
                 }
-                self.source_data[related_model] = {}
-                self.target_data[related_model] = {}
-
-            with self.source_shard.use(active_only_schemas=False, lock=False):
-                for rel_model in self.source_data.keys():
-                    data = rel_model.objects.all().values_list('pk', *rel_model._meta.unique_together[0])
-                    self.source_data[rel_model] = {d[0]: d[1:] for d in data}
-
-            with self.target_shard_options.use():
-                for rel_model in self.target_data.keys():
-                    data = rel_model.objects.all().values_list('pk', *rel_model._meta.unique_together[0])
-                    self.target_data[rel_model] = {d[1:]: d[0] for d in data}
 
             self.bar_update(bar)
 
@@ -572,6 +655,8 @@ class Command(BaseCommand):
                             *list(self.field_definitions[model].keys()) + ['pk']
                         )
                     )
+
+                    self.read_keys_of_public_rows_that_batch_refers_to(model, object_batch)
 
                     for obj in object_batch:
                         self._check_relations(model, obj)
