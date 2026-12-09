@@ -3,7 +3,9 @@ import importlib
 import importlib.util
 import subprocess
 import sys
+import tempfile
 import types
+from pathlib import Path
 from unittest import mock
 
 from django.core.exceptions import ImproperlyConfigured
@@ -260,6 +262,40 @@ class PluginNamespaceTestCase(SimpleTestCase):
 
             with self.assertRaises(ModuleNotFoundError):
                 importlib.import_module('djanquiltdb.models.fixture.missing')
+
+    def test_a_submodule_of_a_plugin_that_imports_a_missing_module_raises_about_that_module(self):
+        """
+        Case: The plugin's package has a submodule that records the name that it runs under, and then imports a module
+              that does not exist. The submodule is imported through a namespace. The package is written to a temporary
+              directory, because the test runner imports every module of the test packages.
+        Expected: The import raises ModuleNotFoundError about the module that the submodule imports. The submodule ran
+                  once, under its own name, and not a second time under the name in the namespace.
+        """
+        package_directory = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'plugin_package_with_broken_import'
+        package_directory.mkdir()
+        (package_directory / '__init__.py').write_text('names_run_under = []\n')
+        (package_directory / 'broken_submodule.py').write_text(
+            'from plugin_package_with_broken_import import names_run_under\n'
+            '\n'
+            'names_run_under.append(__name__)\n'
+            '\n'
+            'import djanquiltdb_tests_missing_module\n'
+        )
+
+        sys.path.insert(0, str(package_directory.parent))
+        self.addCleanup(sys.path.remove, str(package_directory.parent))
+        self.addCleanup(sys.modules.pop, 'plugin_package_with_broken_import', None)
+        importlib.invalidate_caches()
+
+        plugin_package = importlib.import_module('plugin_package_with_broken_import')
+        plugin_serving_its_package_as_models = types.SimpleNamespace(models=plugin_package, install=lambda: None)
+
+        with self.patch_installed_entry_points(fake_entry_point(plugin=plugin_serving_its_package_as_models)):
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                importlib.import_module('djanquiltdb.models.fixture.broken_submodule')
+
+        self.assertEqual(raised.exception.name, 'djanquiltdb_tests_missing_module')
+        self.assertEqual(plugin_package.names_run_under, ['plugin_package_with_broken_import.broken_submodule'])
 
     def test_the_importer_is_installed_once(self):
         """
