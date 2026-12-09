@@ -479,3 +479,21 @@ class Doughnut(models.Model):
 
     class Meta:
         app_label = 'example'
+
+
+@sharded_model()
+class Layer(models.Model):
+    """A sharded model with a foreign key to itself, so that two rows can refer to each other."""
+
+    name = models.CharField('name', max_length=64)
+    below = models.ForeignKey('self', on_delete=models.CASCADE, null=True, related_name='above')
+
+    class Meta:
+        app_label = 'example'
+
+
+@sharded_model()
+class ProxyLayer(Layer):
+    class Meta:
+        proxy = True
+        app_label = 'example'

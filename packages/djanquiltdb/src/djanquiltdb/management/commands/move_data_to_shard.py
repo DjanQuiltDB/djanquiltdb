@@ -14,7 +14,7 @@ from django.db import IntegrityError, connections
 from django.db.models.signals import post_delete, pre_delete
 
 from djanquiltdb import ShardingMode, State
-from djanquiltdb.collector import SimpleCollector
+from djanquiltdb.collector import SimpleCollector, key_collected_rows_by_concrete_model
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
     acquire_exclusive_lock_of_mapping_value_on_every_node,
@@ -283,6 +283,7 @@ class Command(BaseCommand):
 
             # Collect the data
             collector.collect(objects)
+            key_collected_rows_by_concrete_model(collector)
 
             # And make sure we only collect data from sharded models
             for model in list(collector.data.keys()):

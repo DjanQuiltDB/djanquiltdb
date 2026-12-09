@@ -940,7 +940,7 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
 
         self.command.copy_data()
 
-        self.assertEqual(mock_copy_data_stream.call_count, 26)  # 13 sharded models * 2 = 26
+        self.assertEqual(mock_copy_data_stream.call_count, 28)  # 14 sharded models * 2 = 28
 
     def test_get_mapped_value(self):
         """

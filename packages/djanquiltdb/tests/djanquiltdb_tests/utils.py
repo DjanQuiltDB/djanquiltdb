@@ -100,6 +100,7 @@ from example.models import (
     Doughnut,
     Flavour,
     Glaze,
+    Layer,
     MirroredUser,
     Note,
     Organization,
@@ -2606,6 +2607,7 @@ class CreateTemplateSchemaTestCase(ShardingTestCase):
                 'example_detailedreport',
                 'example_pudding',
                 'example_doughnut',
+                'example_layer',
                 'example_user_cake',
                 'example_statement_type',
             ],
@@ -3002,7 +3004,19 @@ class GetAllShardedModels(ShardingTestCase):
         ):
             self.assertCountEqual(
                 get_all_sharded_models(),
-                [User, Statement, Suborganization, Cake, QuiltSession, Report, DetailedReport, Pudding, Note, Doughnut],
+                [
+                    User,
+                    Statement,
+                    Suborganization,
+                    Cake,
+                    QuiltSession,
+                    Report,
+                    DetailedReport,
+                    Pudding,
+                    Note,
+                    Doughnut,
+                    Layer,
+                ],
             )
 
     @mock.patch('djanquiltdb.utils.get_model_sharding_mode')
@@ -3052,6 +3066,7 @@ class GetAllShardedModels(ShardingTestCase):
                 "<class 'example.models.DetailedReport'>",
                 "<class 'example.models.Pudding'>",
                 "<class 'example.models.Doughnut'>",
+                "<class 'example.models.Layer'>",
             ],
         )
 
@@ -3077,6 +3092,8 @@ class GetAllShardedModels(ShardingTestCase):
                 "<class 'example.models.DetailedReport'>",
                 "<class 'example.models.Pudding'>",
                 "<class 'example.models.Doughnut'>",
+                "<class 'example.models.Layer'>",
+                "<class 'example.models.ProxyLayer'>",  # This is a proxy model
             ],
         )
 

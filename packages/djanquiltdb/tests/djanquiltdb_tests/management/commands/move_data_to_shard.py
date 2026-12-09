@@ -5,12 +5,14 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError, IntegrityError
 from django.db.models.signals import post_delete, pre_delete
 from django.test import override_settings
 
+from djanquiltdb import ShardingMode
 from djanquiltdb.collector import SimpleCollector
 from djanquiltdb.db import connection
 from djanquiltdb.decorators import override_sharding_setting
@@ -27,6 +29,8 @@ from djanquiltdb_tests.sql import CREATE_ALLUPPERCASE, DROP_ALLUPPERCASE
 from example.models import (
     Cake,
     DetailedReport,
+    Layer,
+    MirroredUser,
     Note,
     Organization,
     OrganizationShard,
@@ -189,6 +193,90 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
                 [(report.pk, report.detail) for report in DetailedReport.objects.all()],
                 [(detailed_report.pk, 'One hundred and thirty five of them.')],
             )
+
+    def test_moving_through_a_proxy_of_a_sharded_model_moves_its_rows(self):
+        """
+        Case: A Cake is moved through ProxyCake, a proxy of the sharded model Cake.
+        Expected: The Cake is in the target shard, and no longer in the source shard.
+        """
+        with use_shard(self.source_shard):
+            cake = Cake.objects.create(name='Layer cake')
+
+        self.move_through_a_proxy('example.proxycake', cake.pk)
+
+        with use_shard(self.source_shard):
+            self.assertFalse(Cake.objects.filter(pk=cake.pk).exists())
+
+        with use_shard(self.target_shard):
+            self.assertEqual(list(Cake.objects.filter(pk=cake.pk).values_list('name', flat=True)), ['Layer cake'])
+
+    def move_through_a_proxy(self, model_name, root_object_id):
+        call_command(
+            'move_data_to_shard',
+            '--source-shard-alias',
+            self.source_shard.alias,
+            '--target-shard-alias',
+            self.target_shard.alias,
+            '--root-object-id',
+            str(root_object_id),
+            '--model-name',
+            model_name,
+            '--no-input',
+            '--quiet',
+        )
+
+    def test_moving_through_a_proxy_of_a_sharded_model_resets_the_sequence_of_its_table(self):
+        """
+        Case: A Cake is moved through ProxyCake, a proxy of the sharded model Cake, to a shard without Cakes. Then a
+              Cake is created in the target shard.
+        Expected: The new Cake gets the id after the id of the moved Cake.
+        """
+        with use_shard(self.source_shard):
+            cake = Cake.objects.create(name='Layer cake')
+
+        self.move_through_a_proxy('example.proxycake', cake.pk)
+
+        with use_shard(self.target_shard):
+            self.assertEqual(Cake.objects.create(name='Sponge cake').pk, cake.pk + 1)
+
+    def test_moving_through_a_proxy_moves_a_row_that_the_collector_reaches_twice(self):
+        """
+        Case: Two Layers refer to each other through their foreign key to Layer. One of them is moved through
+              ProxyLayer, a proxy of the sharded model Layer, so the collector reaches it as the root object and again
+              through the foreign key of the other Layer.
+        Expected: Both Layers are in the target shard, and no longer in the source shard.
+        """
+        with use_shard(self.source_shard):
+            top = Layer.objects.create(name='top')
+            bottom = Layer.objects.create(name='bottom', below=top)
+            Layer.objects.filter(pk=top.pk).update(below=bottom)
+
+        self.move_through_a_proxy('example.proxylayer', top.pk)
+
+        with use_shard(self.source_shard):
+            self.assertFalse(Layer.objects.exists())
+
+        with use_shard(self.target_shard):
+            self.assertCountEqual(Layer.objects.values_list('name', flat=True), ['top', 'bottom'])
+
+    def test_moving_through_a_sharded_proxy_of_a_mirrored_model_moves_nothing(self):
+        """
+        Case: An OVERRIDE_SHARDING_MODE entry declares ProxyMirroredUser sharded, while the model that it is a proxy of,
+              MirroredUser, is mirrored. A MirroredUser is moved through ProxyMirroredUser.
+        Expected: The MirroredUser is left out of the move, so it stays as it was.
+        """
+        # The command looks up the mapping object by the id of the root object, so the MirroredUser gets the id of the
+        # organization, which is the only id that has a mapping object.
+        mirrored_user = MirroredUser.objects.create(id=self.organization.id, name='Luke', email='luke@layton.l5')
+        override_sharding_mode = {
+            **settings.QUILT_DB['OVERRIDE_SHARDING_MODE'],
+            ('example', 'proxymirroreduser'): ShardingMode.SHARDED,
+        }
+
+        with override_sharding_setting('OVERRIDE_SHARDING_MODE', override_sharding_mode):
+            self.move_through_a_proxy('example.proxymirroreduser', mirrored_user.pk)
+
+        self.assertEqual(list(MirroredUser.objects.values_list('pk', flat=True)), [mirrored_user.pk])
 
     def _add_materialized_views(self):
         """

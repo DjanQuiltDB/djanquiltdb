@@ -689,6 +689,7 @@ class DynamicDbRouterTestCase(ShardingTestCase):
             'example_detailedreport',
             'example_pudding',
             'example_doughnut',
+            'example_layer',
             'example_user_cake',
             'example_statement_type',
         ]
