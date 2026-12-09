@@ -25,6 +25,8 @@ from example.models import (
     Shard,
     Slice,
     SliceEvent,
+    Tier,
+    TierEvent,
     Waffle,
     WaffleEvent,
 )
@@ -476,6 +478,27 @@ class PurgeShardDataTestCase(ShardingTransactionTestCase):
 
                 with use_shard(self.source_shard, active_only_schemas=False, lock=False):
                     self.assertTrue(SliceEvent.objects.filter(pgh_obj_id=deleted_slice_pk).exists())
+
+    def test_purging_a_proxy_root_deletes_the_events_of_the_rows_of_its_concrete_model(self):
+        """
+        Case: A Tier has an upper tier. The Tier is purged from the shard through its proxy TierProxy, once with
+              Django's collector and once with the simple collector. The collector collects the Tier under TierProxy
+              and the upper tier under Tier.
+        Expected: The source shard has no events of either tier left.
+        """
+        for simple_collector in (False, True):
+            with self.subTest(simple_collector=simple_collector):
+                with use_shard(self.source_shard):
+                    lower_tier = Tier.objects.create(flavour=f'sponge {simple_collector}')
+                    upper_tier = Tier.objects.create(flavour=f'mousse {simple_collector}', lower_tier=lower_tier)
+
+                self.purge('example.tierproxy', lower_tier, simple_collector)
+
+                with use_shard(self.source_shard, active_only_schemas=False, lock=False):
+                    self.assertEqual(
+                        list(TierEvent.objects.filter(pgh_obj_id__in=[lower_tier.pk, upper_tier.pk])),
+                        [],
+                    )
 
 
 class KeepOnlyTheEventsOfCollectedRowsTestCase(SimpleTestCase):

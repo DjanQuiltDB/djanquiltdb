@@ -68,7 +68,11 @@ def delete_events_of_purged_rows(command, pk_set):
     from django.apps import apps
     from djanquiltdb.utils import use_shard
 
-    purged_pks_by_model = {model._meta.concrete_model: pks for model, pks in pk_set.items()}
+    # A proxy and its concrete model can both be in pk_set, for example when the root object is a row of a proxy.
+    purged_pks_by_model = {}
+
+    for model, pks in pk_set.items():
+        purged_pks_by_model.setdefault(model._meta.concrete_model, set()).update(pks)
 
     with use_shard(command.shard, active_only_schemas=False, lock=False):
         for model in apps.get_models():

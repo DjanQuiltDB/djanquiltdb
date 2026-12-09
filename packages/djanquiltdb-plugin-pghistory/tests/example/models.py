@@ -38,6 +38,28 @@ class Slice(models.Model):
         app_label = 'example'
 
 
+# A Tier sits on the tier below it. A purge that starts from a TierProxy collects the root under the proxy and the tiers
+# above it under Tier, so the primary keys of one table reach the hooks under two models.
+@track()
+@sharded_model()
+class Tier(models.Model):
+    lower_tier = models.ForeignKey('self', null=True, on_delete=models.CASCADE, related_name='upper_tiers')
+    flavour = models.CharField('flavour', max_length=128)
+
+    class Meta:
+        app_label = 'example'
+
+
+class TierProxy(Tier):
+    """
+    A proxy of Tier, without trackers of its own. It gets the mode of Tier.
+    """
+
+    class Meta:
+        app_label = 'example'
+        proxy = True
+
+
 # track_mirrored() does not read the mode from the model, so it works with the mode decorator above it. The proxy field
 # reads a key from the denormalized context.
 @mirrored_model()
