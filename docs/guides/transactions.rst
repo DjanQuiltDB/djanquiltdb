@@ -35,12 +35,10 @@ with these differences:
 On the primary node, or in a project with one node, both transactions are the same one, and ``atomic()`` opens one
 transaction, as Django's does.
 
-``atomic()`` decides whether to open the transaction on the primary node as well when it is called. In
-``with transaction.atomic():`` that is when the block is entered. A decorator is called when the function is decorated,
-which is usually when its module is imported and no shard is active, so a function decorated with
-``@transaction.atomic`` opens its transaction on the connection that is active when it runs, and never on the primary
-node as well. Use ``with transaction.atomic():`` inside the function for a block that writes a mirrored model from a
-shard on another node.
+``atomic()`` decides whether to open the transaction on the primary node as well when the block is entered. For a
+function decorated with ``@transaction.atomic``, that is each time the function is called, so the function opens its
+transaction on the connection that is active when it runs, and on the primary node as well when that connection is on
+another node.
 
 
 When to import ``djanquiltdb.transaction.atomic``
@@ -55,9 +53,14 @@ that takes ``atomic`` from Django while it is imported, before that moment, keep
 
 Django's ``atomic()`` there opens its transaction on one connection only: the bare decorator on the ``default``
 connection, whatever shard is active, and ``atomic()`` with parentheses on the active connection, without the primary
-node. Import DjanQuiltDB's ``atomic()`` in those modules instead, so that a decorated function opens its transaction on
-the connection that is active when it runs, such as the shard of the instance that a method of a sharded model runs
-in::
+node. Inside a function decorated with Django's ``atomic()``, a ``with transaction.atomic():`` on a shard of another
+node than the primary node is the outermost block on one of the two nodes: on the primary node for ``atomic()`` with
+parentheses, and on the node of the shard for the bare decorator when ``default`` is the primary node. It commits there
+when it exits, also when the function rolls back later.
+
+Import DjanQuiltDB's ``atomic()`` in those modules instead, so that a decorated function opens its transaction on the
+connection that is active when it runs, such as the shard of the instance that a method of a sharded model runs in, and
+on the primary node as well when that connection is on another node::
 
     from djanquiltdb.transaction import atomic
 

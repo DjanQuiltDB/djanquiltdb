@@ -15,11 +15,12 @@ from example.models import Organization, Shard
 class AtomicTestCase(SimpleTestCase):
     def test_default_node(self, mock_transaction_for_nodes, mock_atomic):
         """
-        Case: Call atomic from a default connection, and the default is also the primary.
+        Case: Enter atomic from a default connection, and the default is also the primary.
         Expected: transaction_for_nodes not called. Just the normal Atomic.
         """
         with use_shard(node_name='default', schema_name='public'):
-            atomic(using=None, savepoint=True)
+            with atomic(using=None, savepoint=True):
+                pass
 
         self.assertFalse(mock_transaction_for_nodes.called)
         mock_atomic.assert_called_once_with(None, True, durable=False)
@@ -27,11 +28,12 @@ class AtomicTestCase(SimpleTestCase):
     @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard', 'PRIMARY_DB_ALIAS': 'other'})
     def test_primary_node_sharded(self, mock_transaction_for_nodes, mock_atomic):
         """
-        Case: Call atomic from a sharded context that is not the same as the primary.
+        Case: Enter atomic from a sharded context that is not the same as the primary.
         Expected: transaction_for_nodes called for both the primary and the current connection.
         """
         with use_shard(node_name='default', schema_name='public') as env:
-            atomic(using=None, savepoint=True)
+            with atomic(using=None, savepoint=True):
+                pass
 
             mock_transaction_for_nodes.assert_called_once_with(
                 nodes=['other', env.connection], savepoint=True, durable=False
@@ -41,21 +43,44 @@ class AtomicTestCase(SimpleTestCase):
     @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard', 'PRIMARY_DB_ALIAS': 'other'})
     def test_primary_node(self, mock_transaction_for_nodes, mock_atomic):
         """
-        Case: Call atomic from the default connection, which is not the same as the primary.
+        Case: Enter atomic from the default connection, which is not the same as the primary.
         Expected: transaction_for_nodes called for both the primary and the current connection.
         """
-        atomic(using=None, savepoint=True)
+        with atomic(using=None, savepoint=True):
+            pass
 
         mock_transaction_for_nodes.assert_called_once_with(nodes=['other', connection], savepoint=True, durable=False)
         self.assertFalse(mock_atomic.called)
 
     def test_non_primary_node_sharded(self, mock_transaction_for_nodes, mock_atomic):
         """
-        Case: Call atomic from a non-primary connection from a sharded context.
+        Case: Enter atomic from a non-primary connection from a sharded context.
         Expected: transaction_for_nodes called for both the primary and the current connection.
         """
         with use_shard(node_name='other', schema_name='public') as env:
-            atomic(using=None, savepoint=True)
+            with atomic(using=None, savepoint=True):
+                pass
+
+            mock_transaction_for_nodes.assert_called_once_with(
+                nodes=['default', env.connection], savepoint=True, durable=False
+            )
+            self.assertFalse(mock_atomic.called)
+
+    def test_nodes_are_chosen_when_the_block_is_entered(self, mock_transaction_for_nodes, mock_atomic):
+        """
+        Case: Call atomic without using while no shard is active, and enter the block it returns inside use_shard() of
+              a non-primary connection.
+        Expected: Nothing is chosen when atomic is called. transaction_for_nodes is called for both the primary and the
+                  current connection when the block is entered.
+        """
+        block = atomic(using=None, savepoint=True)
+
+        self.assertFalse(mock_transaction_for_nodes.called)
+        self.assertFalse(mock_atomic.called)
+
+        with use_shard(node_name='other', schema_name='public') as env:
+            with block:
+                pass
 
             mock_transaction_for_nodes.assert_called_once_with(
                 nodes=['default', env.connection], savepoint=True, durable=False
@@ -85,19 +110,25 @@ class AtomicTestCase(SimpleTestCase):
 
     def test_callable(self, mock_transaction_for_nodes, mock_atomic):
         """
-        Case: Call atomic with a function as using argument.
-        Expected: atomic calls itself with using=None, and normal behavior resumes.
+        Case: Call atomic with a function as using argument, while no shard is active, and call the decorated function
+              from a sharded context and from outside one.
+        Expected: Each call of the decorated function chooses the nodes of the connection that is active when it is
+                  called.
         """
 
+        @atomic
         def some_function():
             pass
+
+        self.assertFalse(mock_transaction_for_nodes.called)
+        self.assertFalse(mock_atomic.called)
 
         with self.subTest('From a sharded context'):
             mock_transaction_for_nodes.reset_mock()
             mock_atomic.reset_mock()
 
             with use_shard(node_name='other', schema_name='public') as env:
-                atomic(some_function)
+                some_function()
 
                 mock_transaction_for_nodes.assert_called_once_with(
                     nodes=['default', env.connection], savepoint=True, durable=False
@@ -108,7 +139,7 @@ class AtomicTestCase(SimpleTestCase):
             mock_transaction_for_nodes.reset_mock()
             mock_atomic.reset_mock()
 
-            atomic(some_function)
+            some_function()
 
             self.assertFalse(mock_transaction_for_nodes.called)
             mock_atomic.assert_called_once_with(None, True, durable=False)
@@ -222,6 +253,80 @@ class NestedAtomicOnAnotherNodeTestCase(ShardingTransactionTestCase):
 
         with use_shard(self.other_shard):
             self.assertTrue(Organization.objects.filter(name='Seafarer').exists())
+
+    def test_a_decorated_function_rolls_back_what_an_inner_block_wrote_on_the_primary_node(self):
+        """
+        Case: Inside use_shard() of a shard on another node than the primary node, call a function decorated with the
+              bare @transaction.atomic, which is decorated while no shard is active. The function creates a sharded
+              row, creates a shard inside a transaction.atomic() block, and raises. The router sends the writes of the
+              Shard model to the primary node.
+        Expected: Neither the row nor the shard exists, because the decorated function opens its transaction on the
+                  primary node as well, so the inner block makes a savepoint there.
+        """
+
+        @transaction.atomic
+        def create_organization_and_shard():
+            Organization.objects.create(name='Seafarer')
+
+            with transaction.atomic():
+                Shard.objects.create(alias='Shallows', node_name='default', schema_name='shallows', state='A')
+
+            raise ValueError()
+
+        with use_shard(self.other_shard):
+            with self.assertRaises(ValueError):
+                create_organization_and_shard()
+
+            self.assertFalse(Organization.objects.filter(name='Seafarer').exists())
+
+        with use_shard(node_name='default', schema_name='public'):
+            self.assertFalse(Shard.objects.filter(alias='Shallows').exists())
+
+    def test_a_function_decorated_with_parentheses_rolls_back_its_write_on_the_primary_node(self):
+        """
+        Case: Inside use_shard() of a shard on another node than the primary node, call a function decorated with
+              @transaction.atomic(), which is decorated while no shard is active. The function creates a shard and
+              raises. The router sends the writes of the Shard model to the primary node.
+        Expected: The shard does not exist, because the decorated function opens its transaction on the primary node as
+                  well.
+        """
+
+        @transaction.atomic()
+        def create_shard():
+            Shard.objects.create(alias='Reef', node_name='default', schema_name='reef', state='A')
+            raise ValueError()
+
+        with use_shard(self.other_shard):
+            with self.assertRaises(ValueError):
+                create_shard()
+
+        with use_shard(node_name='default', schema_name='public'):
+            self.assertFalse(Shard.objects.filter(alias='Reef').exists())
+
+    def test_a_decorated_function_that_calls_itself_rolls_back_every_call(self):
+        """
+        Case: Inside use_shard() of a shard on another node than the primary node, call a function decorated with
+              @transaction.atomic that creates a shard and calls itself once to create another one. The inner call
+              raises after it creates its shard. The router sends the writes of the Shard model to the primary node.
+        Expected: Neither shard exists, because each call opens its block on the primary node as well, and the inner
+                  call is nested in the outer one.
+        """
+
+        @transaction.atomic
+        def create_shards(aliases):
+            Shard.objects.create(alias=aliases[0], node_name='default', schema_name=aliases[0].lower(), state='A')
+
+            if len(aliases) > 1:
+                create_shards(aliases[1:])
+            else:
+                raise ValueError()
+
+        with use_shard(self.other_shard):
+            with self.assertRaises(ValueError):
+                create_shards(['Lagoon', 'Atoll'])
+
+        with use_shard(node_name='default', schema_name='public'):
+            self.assertFalse(Shard.objects.filter(alias__in=['Lagoon', 'Atoll']).exists())
 
     def test_durable_block_inside_another_block_raises(self):
         """
