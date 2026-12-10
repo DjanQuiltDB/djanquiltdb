@@ -1,3 +1,13 @@
+v 4.7.2 (2026-12-14)
+--------------------
+Altered:
+ * Fixed ``delete_data()`` of ``move_data_to_shard`` raising ``TypeError`` when a subclass of the command calls it
+   without ``pk_set``.
+ * Fixed ``move_shard_to_node`` reading every row of each public table that a foreign key of the shard refers to, on
+   both nodes and once per model with such a foreign key, instead of only the rows that the shard refers to.
+ * Fixed ``move_data_to_shard`` leaving the root object in the source shard, and ``purge_shard_data`` raising
+   ``CommandError``, when the root object is a row of a proxy of a sharded model.
+
 v 4.7.1 (2026-12-09)
 --------------------
 Altered:
