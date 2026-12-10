@@ -56,13 +56,14 @@ def delete_moved_events(command, pk_set):
 
 def delete_events_of_purged_rows(command, pk_set):
     """
-    Deletes the events of the purged rows, served as the post_delete hook of purge_shard_data. Django's collector does
-    not follow the relations of events, which have on_delete=DO_NOTHING, and the simple collector has already deleted
-    the events that it found, so this finds nothing then.
+    Deletes the events of the rows that purge_shard_data purges, served as its pre_delete hook. Django's collector does
+    not follow the relations of events, which have on_delete=DO_NOTHING, so it does not delete them. The simple
+    collector collects the events that it finds, and its delete finds them deleted here already.
 
     An event is deleted when its pgh_obj foreign key points at a purged row. An event model without that foreign key
     has no other link to the rows than its snapshots, so its events are deleted when a snapshot of a foreign key points
-    at a purged row.
+    at a purged row. A foreign key with to_field refers to another field than the primary key, and its snapshot holds
+    the value of that field. The hook runs before the delete, so that it can read those values from the purged rows.
     """
     import pghistory.models
     from django.apps import apps
@@ -85,7 +86,11 @@ def delete_events_of_purged_rows(command, pk_set):
                 fields = [field for field in model._meta.concrete_fields if field.many_to_one]
 
             for field in fields:
-                purged_pks = purged_pks_by_model.get(field.related_model._meta.concrete_model)
+                related_model = field.related_model._meta.concrete_model
+                purged_pks = purged_pks_by_model.get(related_model)
 
                 if purged_pks:
-                    model.objects.filter(**{f'{field.attname}__in': purged_pks}).delete()
+                    referred_values = related_model._base_manager.filter(pk__in=purged_pks).values(
+                        field.target_field.attname
+                    )
+                    model.objects.filter(**{f'{field.attname}__in': referred_values}).delete()

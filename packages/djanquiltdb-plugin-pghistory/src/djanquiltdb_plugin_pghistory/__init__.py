@@ -42,7 +42,7 @@ plugin = SimpleNamespace(
     ),
     purge_shard_data=SimpleNamespace(
         post_collect=data_moves.keep_only_the_events_of_collected_rows,
-        post_delete=data_moves.delete_events_of_purged_rows,
+        pre_delete=data_moves.delete_events_of_purged_rows,
     ),
 )
 

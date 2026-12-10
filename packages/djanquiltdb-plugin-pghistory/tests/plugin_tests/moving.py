@@ -25,8 +25,11 @@ from example.models import (
     Shard,
     Slice,
     SliceEvent,
+    Tart,
+    TartEvent,
     Tier,
     TierEvent,
+    Tray,
     Waffle,
     WaffleEvent,
 )
@@ -500,6 +503,28 @@ class PurgeShardDataTestCase(ShardingTransactionTestCase):
                         [],
                     )
 
+    def test_purging_a_row_matches_a_snapshot_of_a_foreign_key_to_another_field_by_the_value_of_that_field(self):
+        """
+        Case: A Tart refers to the code of its Tray, and its events have no pgh_obj, only a snapshot of that foreign
+              key. Another Tray has the primary key of the first Tray as its code, and a Tart too. The first Tray is
+              purged from the shard, once with Django's collector and once with the simple collector.
+        Expected: The events of the Tart of the purged Tray are deleted, and the events of the Tart of the other Tray
+                  stay.
+        """
+        for simple_collector in (False, True):
+            with self.subTest(simple_collector=simple_collector):
+                with use_shard(self.source_shard):
+                    purged_tray = Tray.objects.create(code=f'apricot {simple_collector}')
+                    other_tray = Tray.objects.create(code=str(purged_tray.pk))
+                    Tart.objects.create(tray=purged_tray, filling='apricot')
+                    Tart.objects.create(tray=other_tray, filling='plum')
+
+                self.purge('example.tray', purged_tray, simple_collector)
+
+                with use_shard(self.source_shard, active_only_schemas=False, lock=False):
+                    self.assertFalse(TartEvent.objects.filter(tray_id=purged_tray.code).exists())
+                    self.assertTrue(TartEvent.objects.filter(tray_id=other_tray.code).exists())
+
 
 class KeepOnlyTheEventsOfCollectedRowsTestCase(SimpleTestCase):
     def test_an_event_model_whose_events_are_all_left_out_stays_in_the_collected_data(self):
@@ -525,7 +550,7 @@ class DataMoveHooksTestCase(SimpleTestCase):
         self.assertIn(keep_only_the_events_of_collected_rows, plugin_hooks('move_data_to_shard.post_collect'))
         self.assertIn(delete_moved_events, plugin_hooks('move_data_to_shard.post_delete'))
         self.assertIn(keep_only_the_events_of_collected_rows, plugin_hooks('purge_shard_data.post_collect'))
-        self.assertIn(delete_events_of_purged_rows, plugin_hooks('purge_shard_data.post_delete'))
+        self.assertIn(delete_events_of_purged_rows, plugin_hooks('purge_shard_data.pre_delete'))
 
 
 @run_only_when_the_context_table_is(ShardingMode.PUBLIC)
