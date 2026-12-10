@@ -5,12 +5,14 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError, IntegrityError
 from django.db.models.signals import post_delete, pre_delete
 from django.test import override_settings
 
+from djanquiltdb import ShardingMode
 from djanquiltdb.collector import SimpleCollector
 from djanquiltdb.db import connection
 from djanquiltdb.decorators import override_sharding_setting
@@ -27,6 +29,8 @@ from djanquiltdb_tests.sql import CREATE_ALLUPPERCASE, DROP_ALLUPPERCASE
 from example.models import (
     Cake,
     DetailedReport,
+    Layer,
+    MirroredUser,
     Note,
     Organization,
     OrganizationShard,
@@ -38,6 +42,15 @@ from example.models import (
     Type,
     User,
 )
+
+
+class MoveCommandDeletingWithOnlyCollector(MoveCommand):
+    """
+    A subclass of move_data_to_shard whose delete_data calls the delete_data of the command with only the collector.
+    """
+
+    def delete_data(self, collector, pk_set):
+        super().delete_data(collector)
 
 
 class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
@@ -181,6 +194,90 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
                 [(detailed_report.pk, 'One hundred and thirty five of them.')],
             )
 
+    def test_moving_through_a_proxy_of_a_sharded_model_moves_its_rows(self):
+        """
+        Case: A Cake is moved through ProxyCake, a proxy of the sharded model Cake.
+        Expected: The Cake is in the target shard, and no longer in the source shard.
+        """
+        with use_shard(self.source_shard):
+            cake = Cake.objects.create(name='Layer cake')
+
+        self.move_through_a_proxy('example.proxycake', cake.pk)
+
+        with use_shard(self.source_shard):
+            self.assertFalse(Cake.objects.filter(pk=cake.pk).exists())
+
+        with use_shard(self.target_shard):
+            self.assertEqual(list(Cake.objects.filter(pk=cake.pk).values_list('name', flat=True)), ['Layer cake'])
+
+    def move_through_a_proxy(self, model_name, root_object_id):
+        call_command(
+            'move_data_to_shard',
+            '--source-shard-alias',
+            self.source_shard.alias,
+            '--target-shard-alias',
+            self.target_shard.alias,
+            '--root-object-id',
+            str(root_object_id),
+            '--model-name',
+            model_name,
+            '--no-input',
+            '--quiet',
+        )
+
+    def test_moving_through_a_proxy_of_a_sharded_model_resets_the_sequence_of_its_table(self):
+        """
+        Case: A Cake is moved through ProxyCake, a proxy of the sharded model Cake, to a shard without Cakes. Then a
+              Cake is created in the target shard.
+        Expected: The new Cake gets the id after the id of the moved Cake.
+        """
+        with use_shard(self.source_shard):
+            cake = Cake.objects.create(name='Layer cake')
+
+        self.move_through_a_proxy('example.proxycake', cake.pk)
+
+        with use_shard(self.target_shard):
+            self.assertEqual(Cake.objects.create(name='Sponge cake').pk, cake.pk + 1)
+
+    def test_moving_through_a_proxy_moves_a_row_that_the_collector_reaches_twice(self):
+        """
+        Case: Two Layers refer to each other through their foreign key to Layer. One of them is moved through
+              ProxyLayer, a proxy of the sharded model Layer, so the collector reaches it as the root object and again
+              through the foreign key of the other Layer.
+        Expected: Both Layers are in the target shard, and no longer in the source shard.
+        """
+        with use_shard(self.source_shard):
+            top = Layer.objects.create(name='top')
+            bottom = Layer.objects.create(name='bottom', below=top)
+            Layer.objects.filter(pk=top.pk).update(below=bottom)
+
+        self.move_through_a_proxy('example.proxylayer', top.pk)
+
+        with use_shard(self.source_shard):
+            self.assertFalse(Layer.objects.exists())
+
+        with use_shard(self.target_shard):
+            self.assertCountEqual(Layer.objects.values_list('name', flat=True), ['top', 'bottom'])
+
+    def test_moving_through_a_sharded_proxy_of_a_mirrored_model_moves_nothing(self):
+        """
+        Case: An OVERRIDE_SHARDING_MODE entry declares ProxyMirroredUser sharded, while the model that it is a proxy of,
+              MirroredUser, is mirrored. A MirroredUser is moved through ProxyMirroredUser.
+        Expected: The MirroredUser is left out of the move, so it stays as it was.
+        """
+        # The command looks up the mapping object by the id of the root object, so the MirroredUser gets the id of the
+        # organization, which is the only id that has a mapping object.
+        mirrored_user = MirroredUser.objects.create(id=self.organization.id, name='Luke', email='luke@layton.l5')
+        override_sharding_mode = {
+            **settings.QUILT_DB['OVERRIDE_SHARDING_MODE'],
+            ('example', 'proxymirroreduser'): ShardingMode.SHARDED,
+        }
+
+        with override_sharding_setting('OVERRIDE_SHARDING_MODE', override_sharding_mode):
+            self.move_through_a_proxy('example.proxymirroreduser', mirrored_user.pk)
+
+        self.assertEqual(list(MirroredUser.objects.values_list('pk', flat=True)), [mirrored_user.pk])
+
     def _add_materialized_views(self):
         """
         Give both shards a materialized view over the organizations, a second one stacked on the first through a plain
@@ -231,12 +328,13 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
         with use_shard(shard, active_only_schemas=False, lock=False):
             return Organization.objects.filter(pk=self.organization.pk).exists()
 
-    def move_with_a_plugin_that_records_its_hooks(self, options):
+    def move_with_a_plugin_that_records_its_hooks(self, options, command='move_data_to_shard'):
         """
-        Moves the organization while a plugin is installed whose hooks record when they run. Each record has the name
-        of the hook, whether a transaction is open, whether the organization is in the target shard and in the source
-        shard, and the primary keys of the moved organizations that the hook received. post_collect receives the
-        collected rows, and the other hooks receive their primary keys, so both are recorded as primary keys.
+        Moves the organization with the command while a plugin is installed whose hooks record when they run. Each
+        record has the name of the hook, whether a transaction is open, whether the organization is in the target shard
+        and in the source shard, and the primary keys of the moved organizations that the hook received. post_collect
+        receives the collected rows, and the other hooks receive their primary keys, so both are recorded as primary
+        keys.
         """
         calls = []
 
@@ -259,7 +357,7 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
         )
 
         with plugin_installed(plugin):
-            call_command('move_data_to_shard', *map(str, options))
+            call_command(command, *map(str, options))
 
         return calls
 
@@ -305,17 +403,106 @@ class MoveDataToShardTransactionTestCase(ShardingTransactionTestCase):
             ],
         )
 
-    def move_with_a_plugin_that_leaves_out(self, model, options):
+    def test_the_delete_hooks_of_a_plugin_run_when_a_subclass_deletes_with_only_the_collector(self):
         """
-        Moves the organization while a plugin is installed whose post_collect hook removes every collected row of the
-        model.
+        Case: The organization is moved with a subclass of the command whose delete_data calls the delete_data of the
+              command with only the collector, while a plugin has every hook of move_data_to_shard.
+        Expected: The organization is deleted from the source shard, and pre_delete and post_delete run around the
+                  delete with the primary keys of the copied rows.
+        """
+        moved = [self.organization.pk]
+
+        self.assertEqual(
+            self.move_with_a_plugin_that_records_its_hooks(
+                self.options, command=MoveCommandDeletingWithOnlyCollector()
+            ),
+            [
+                ('post_collect', False, False, True, moved),
+                ('enter move_context', True, False, True, None),
+                ('pre_copy', True, False, True, moved),
+                ('post_copy', True, True, True, moved),
+                ('pre_delete', True, True, True, moved),
+                ('post_delete', True, True, False, moved),
+                ('exit move_context', True, True, False, None),
+            ],
+        )
+
+    def test_the_delete_hooks_receive_the_copied_rows_that_django_does_not_collect_when_a_subclass_omits_pk_set(self):
+        """
+        Case: The organization has a Note, which the simple collector finds through its foreign key and Django's
+              collector does not. The organization is moved with a subclass of the command whose delete_data calls the
+              delete_data of the command with only Django's collector, while a plugin records the primary keys of the
+              Notes that pre_delete and post_delete receive.
+        Expected: pre_delete and post_delete receive the primary key of the copied Note.
+        """
+        with use_shard(self.source_shard):
+            note = Note.objects.create(organization=self.organization, text='copied')
+
+        received = []
+        plugin = SimpleNamespace(
+            move_data_to_shard=SimpleNamespace(
+                pre_delete=lambda command, pk_set: received.append(('pre_delete', list(pk_set.get(Note, [])))),
+                post_delete=lambda command, pk_set: received.append(('post_delete', list(pk_set.get(Note, [])))),
+            )
+        )
+
+        with plugin_installed(plugin):
+            call_command(MoveCommandDeletingWithOnlyCollector(), *map(str, self.options))
+
+        self.assertEqual(received, [('pre_delete', [note.pk]), ('post_delete', [note.pk])])
+
+    def test_delete_data_without_pk_set_raises_when_the_command_copied_nothing(self):
+        """
+        Case: delete_data is called with only a collector on a command that has not moved anything.
+        Expected: A TypeError is raised, and the organization stays in the source shard.
+        """
+        command = MoveCommand()
+        command.source_shard = self.source_shard
+        command.quiet = True
+
+        with use_shard(self.source_shard):
+            collector = SimpleCollector(connection=connection)
+            collector.collect([Organization.objects.get(pk=self.organization.pk)])
+
+        with self.assertRaises(TypeError):
+            command.delete_data(collector)
+
+        self.assertTrue(self.organization_is_in(self.source_shard))
+
+    def test_a_row_that_a_hook_leaves_out_is_not_deleted_when_a_subclass_omits_pk_set(self):
+        """
+        Case: The organization has a Report, which Django's collector finds through its foreign key with
+              on_delete=CASCADE. The organization is moved with a subclass of the command whose delete_data calls the
+              delete_data of the command with only Django's collector, while a plugin's post_collect hook removes the
+              Report from the collected rows.
+        Expected: The move fails with an IntegrityError and changes nothing: the Report is not deleted although
+                  Django's collector found it, because it was not copied.
+        """
+        with use_shard(self.source_shard):
+            Report.objects.create(organization=self.organization, title='Puzzles')
+
+        with self.assertRaises(IntegrityError):
+            self.move_with_a_plugin_that_leaves_out(
+                Report, self.options, command=MoveCommandDeletingWithOnlyCollector()
+            )
+
+        self.assertFalse(self.organization_is_in(self.target_shard))
+        self.assertTrue(self.organization_is_in(self.source_shard))
+
+        with use_shard(self.source_shard):
+            self.assertEqual(list(Report.objects.values_list('title', flat=True)), ['Puzzles'])
+
+    def move_with_a_plugin_that_leaves_out(self, model, options, command='move_data_to_shard'):
+        """
+        Moves the organization with the command while a plugin is installed whose post_collect hook removes every
+        collected row of the model.
         """
         plugin = SimpleNamespace(
             move_data_to_shard=SimpleNamespace(post_collect=lambda command, data: data[model].clear())
         )
 
         with plugin_installed(plugin):
-            call_command('move_data_to_shard', *map(str, options))
+            call_command(command, *map(str, options))
 
     def notes_in(self, shard):
         with use_shard(shard, active_only_schemas=False, lock=False):

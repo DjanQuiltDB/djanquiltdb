@@ -2,17 +2,21 @@ import re
 from types import SimpleNamespace
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.admin.utils import NestedObjects
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError
 from django.db.models.signals import post_delete, pre_delete
 
+from djanquiltdb import ShardingMode
+from djanquiltdb.decorators import override_sharding_setting
 from djanquiltdb.management.commands.purge_shard_data import Command
 from djanquiltdb.utils import State, create_template_schema, use_shard
 from djanquiltdb_tests import ShardingTestCase
 from djanquiltdb_tests.plugin_hooks import plugin_installed, recording_plugin
 from example.models import (
     Cake,
+    MirroredUser,
     Note,
     Organization,
     OrganizationShard,
@@ -542,6 +546,61 @@ class PurgeShardDataTransactionTestCase(ShardingTestCase):
         # Check if all the data is still on the target shard
         for model, instances in self.expected_data.items():
             self.assertEqual(list(model.objects.using(self.target_shard).all()), list(self.expected_data[model]))
+
+    def test_purging_through_a_proxy_of_a_sharded_model_deletes_its_rows(self):
+        """
+        Case: A Cake that a User has is purged through ProxyCake, a proxy of the sharded model Cake, once with Django's
+              collector and once with the simple collector.
+        Expected: The Cake and its row of the many-to-many relation are deleted from the shard, and the other Cakes
+                  stay.
+        """
+        for cake, simple_collector in ((self.cake_1, False), (self.cake_2, True)):
+            with self.subTest(simple_collector=simple_collector):
+                call_command(
+                    'purge_shard_data',
+                    **{
+                        **self.options,
+                        'model_name': 'example.ProxyCake',
+                        'object_value': str(cake.pk),
+                        'simple_collector': simple_collector,
+                    },
+                )
+
+                with use_shard(self.source_shard):
+                    self.assertFalse(Cake.objects.filter(pk=cake.pk).exists())
+                    self.assertFalse(self.user_cake_model.objects.filter(cake_id=cake.pk).exists())
+                    self.assertTrue(Cake.objects.filter(pk=self.cake_3.pk).exists())
+
+    def test_purging_through_a_sharded_proxy_of_a_mirrored_model_raises(self):
+        """
+        Case: An OVERRIDE_SHARDING_MODE entry declares ProxyMirroredUser sharded, while the model that it is a proxy of,
+              MirroredUser, is mirrored. A MirroredUser is purged through ProxyMirroredUser, once with Django's
+              collector and once with the simple collector.
+        Expected: A CommandError about collected mirrored models is raised, and the MirroredUser stays.
+        """
+        mirrored_user = MirroredUser.objects.create(name='Luke', email='luke@layton.l5')
+        override_sharding_mode = {
+            **settings.QUILT_DB['OVERRIDE_SHARDING_MODE'],
+            ('example', 'proxymirroreduser'): ShardingMode.SHARDED,
+        }
+
+        for simple_collector in (False, True):
+            with (
+                self.subTest(simple_collector=simple_collector),
+                override_sharding_setting('OVERRIDE_SHARDING_MODE', override_sharding_mode),
+            ):
+                with self.assertRaisesRegex(CommandError, 'collected mirrored models'):
+                    call_command(
+                        'purge_shard_data',
+                        **{
+                            **self.options,
+                            'model_name': 'example.ProxyMirroredUser',
+                            'object_value': str(mirrored_user.pk),
+                            'simple_collector': simple_collector,
+                        },
+                    )
+
+                self.assertTrue(MirroredUser.objects.filter(pk=mirrored_user.pk).exists())
 
     @mock.patch('djanquiltdb.management.commands.purge_shard_data.Command.confirm')
     @mock.patch('djanquiltdb.management.commands.purge_shard_data.Command.log')

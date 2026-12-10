@@ -1,3 +1,11 @@
+v 1.2.1 (unreleased)
+--------------------
+Altered:
+ * Fixed ``purge_shard_data`` with Django's collector keeping the events of some purged rows when the root object is a
+   row of a proxy model.
+ * Fixed ``purge_shard_data`` matching the snapshot of a foreign key with ``to_field`` against the primary keys of the
+   purged rows, which kept the events of those rows and deleted the events of other rows.
+
 v 1.2.0 (2026-11-12)
 --------------------
 Added:

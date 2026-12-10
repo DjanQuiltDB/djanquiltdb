@@ -105,6 +105,11 @@ rows out of the move. Inside the transaction, ``move_context`` wraps the copy an
 ``post_delete`` is where a plugin deletes moved rows that Django's collector does not find. The delete only removes
 rows that were copied. See :ref:`command_hooks`.
 
+The command's ``delete_data(collector, pk_set)`` runs the ``pre_delete`` and ``post_delete`` hooks, and deletes only the
+rows in ``pk_set``. If you override it in a subclass of the command, call ``super().delete_data(collector, pk_set)``
+from your override, or the hooks of the plugins do not run, and rows that were not copied are deleted too. Without
+``pk_set``, it deletes the rows that the command copied.
+
 
 ``get_target_shard``
 --------------------

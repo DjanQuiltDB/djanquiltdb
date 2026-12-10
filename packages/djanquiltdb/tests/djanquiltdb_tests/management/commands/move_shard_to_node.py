@@ -40,7 +40,9 @@ from example.models import (
     CakeType,
     CoatingType,
     DetailedReport,
+    Doughnut,
     Flavour,
+    Glaze,
     MirroredUser,
     Organization,
     OrganizationShard,
@@ -938,7 +940,7 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
 
         self.command.copy_data()
 
-        self.assertEqual(mock_copy_data_stream.call_count, 24)  # 12 sharded models * 2 = 24
+        self.assertEqual(mock_copy_data_stream.call_count, 28)  # 14 sharded models * 2 = 28
 
     def test_get_mapped_value(self):
         """
@@ -1388,6 +1390,57 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
             queries,
         )
 
+    def test_retarget_relations_reads_only_the_public_rows_that_the_shard_refers_to(self):
+        """
+        Case: Both nodes have twenty CakeTypes, with other ids on the target node. The shard has a Cake that refers to
+              one of them. retarget_relations runs.
+        Expected: The Cake is retargeted to the CakeType with the same name on the target node. Every query that reads
+                  the table of a public model that a foreign key of the shard refers to is filtered, on both nodes.
+        """
+        create_schema_on_node(
+            schema_name=self.target_shard_options.schema_name,
+            node_name=self.target_shard_options.node_name,
+            migrate=True,
+        )
+
+        with use_shard(node_name='default', schema_name='public'):
+            for number in range(1, 21):
+                CakeType.objects.create(name=f'flavour {number}', id=number)
+
+        with use_shard(node_name='other', schema_name='public'):
+            for number in range(1, 21):
+                CakeType.objects.create(name=f'flavour {number}', id=number + 100)
+
+        with self.target_shard_options.use():
+            cake = Cake.objects.create(name='Lemon drizzle', type_id=7)
+
+        self.command.source_shard = self.source_shard
+        self.command.target_shard_options = self.target_shard_options
+
+        with (
+            CaptureQueriesContext(connections['default']) as source_queries,
+            CaptureQueriesContext(connections['other']) as target_queries,
+        ):
+            self.command.retarget_relations()
+
+        with self.target_shard_options.use():
+            self.assertEqual(Cake.objects.get(id=cake.id).type_id, 107)
+
+        public_tables = {
+            field_definition['related_model']._meta.db_table
+            for field_definitions in self.command.field_definitions.values()
+            for field_definition in field_definitions.values()
+        }
+        unfiltered_reads = [
+            query['sql']
+            for query in [*source_queries.captured_queries, *target_queries.captured_queries]
+            if query['sql'].startswith('SELECT')
+            and any(f'FROM "{table}"' in query['sql'] for table in public_tables)
+            and ' WHERE ' not in query['sql']
+        ]
+        self.assertIn(CakeType._meta.db_table, public_tables)
+        self.assertEqual(unfiltered_reads, [])
+
     def test_retarget_relations_system_with_missing_data_allow_copy(self):
         """
         Case: Call retarget_relations for a set of data, which has relations to data that is missing on the target node,
@@ -1573,6 +1626,72 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
             self.assertEqual(list(Sprinkle.objects.values_list('code', flat=True)), ['rainbow'])
             self.assertEqual(Pudding.objects.get(id=pudding.id).sprinkle_id, 'rainbow')
 
+    def test_a_public_row_whose_natural_key_is_null_is_found_on_the_target_node(self):
+        """
+        Case: A Doughnut has a foreign key to a Glaze, a public model whose natural key is one field, code. Both nodes
+              have a Glaze whose code is NULL, with another id on each node. Retargeting runs.
+        Expected: The Doughnut points at the Glaze of the target node, and the target node still has one Glaze.
+        """
+        with use_shard(self.source_shard):
+            glaze = Glaze.objects.create(code=None, id=1)
+            doughnut = Doughnut.objects.create(name='plain', glaze=glaze)
+
+        with use_shard(node_name=self.target_shard_options.node_name, schema_name='public'):
+            Glaze.objects.create(code=None, id=5)
+
+        create_schema_on_node(
+            schema_name=self.target_shard_options.schema_name,
+            node_name=self.target_shard_options.node_name,
+            migrate=True,
+        )
+
+        self.command.source_shard = self.source_shard
+        self.command.target_shard_options = self.target_shard_options
+        self.command.target_node = self.target_shard_options.node_name
+        self.command.copy_data()
+        self.command.retarget_relations()
+
+        with self.target_shard_options.use():
+            self.assertEqual(list(Glaze.objects.values_list('id', flat=True)), [5])
+            self.assertEqual(Doughnut.objects.get(id=doughnut.id).glaze_id, 5)
+
+    def test_a_public_row_whose_natural_key_has_a_foreign_key_is_found_on_the_target_node(self):
+        """
+        Case: The natural key of CoatingType is its hash and its foreign key to CakeType. Both nodes have the same
+              CakeType and the same CoatingType, with other ids on the target node. A Cake refers to the CoatingType.
+              Retargeting runs.
+        Expected: The Cake points at the CoatingType of the target node, and the target node still has one CoatingType
+                  and one CakeType.
+        """
+        self.addCleanup(setattr, CoatingType._meta, 'unique_together', CoatingType._meta.unique_together)
+        CoatingType._meta.unique_together = (('hash', 'type'),)
+
+        with use_shard(self.source_shard):
+            cake_type = CakeType.objects.create(name='sponge', id=1)
+            coating_type = CoatingType.objects.create(hash='marzipan', type=cake_type, id=1)
+            cake = Cake.objects.create(name='Battenberg', coating_type=coating_type)
+
+        with use_shard(node_name=self.target_shard_options.node_name, schema_name='public'):
+            CakeType.objects.create(name='sponge', id=11)
+            CoatingType.objects.create(hash='marzipan', type_id=11, id=12)
+
+        create_schema_on_node(
+            schema_name=self.target_shard_options.schema_name,
+            node_name=self.target_shard_options.node_name,
+            migrate=True,
+        )
+
+        self.command.source_shard = self.source_shard
+        self.command.target_shard_options = self.target_shard_options
+        self.command.target_node = self.target_shard_options.node_name
+        self.command.copy_data()
+        self.command.retarget_relations()
+
+        with self.target_shard_options.use():
+            self.assertEqual(list(CakeType.objects.values_list('id', flat=True)), [11])
+            self.assertEqual(list(CoatingType.objects.values_list('id', flat=True)), [12])
+            self.assertEqual(Cake.objects.get(id=cake.id).coating_type_id, 12)
+
     def test_retarget_relations_system_with_missing_data_allow_copy3(self):
         """
         Case: Call retarget_relations for a set of data, which has relations to data that is missing on the target node,
@@ -1693,6 +1812,7 @@ class MoveShardToNodeTestCase(OverrideMirroredRoutingMixin, ShardingTestCase):
 
         cake = UnconstrainedCake(id=1, type_id=5)
 
+        self.command.source_shard = self.source_shard
         self.command.field_definitions = {
             UnconstrainedCake: {'type_id': {'natural_keys': ('name',), 'related_model': CakeType}}
         }

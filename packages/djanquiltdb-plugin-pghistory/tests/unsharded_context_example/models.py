@@ -10,8 +10,15 @@ from djanquiltdb.decorators import mirrored_model, public_model
 from djanquiltdb.decorators.pghistory import track_mirrored, track_public
 
 
+# The default trackers are named next to a manual one, which pghistory.create_event() writes through its own SQL
+# compiler, because the event model has a foreign key to the Context table. The same goes for Recipe.
 @mirrored_model()
-@track_mirrored(context_field=pghistory.ContextForeignKey())
+@track_mirrored(
+    pghistory.InsertEvent(),
+    pghistory.UpdateEvent(),
+    pghistory.ManualEvent('kitchen.inspected'),
+    context_field=pghistory.ContextForeignKey(),
+)
 class Kitchen(models.Model):
     name = models.CharField('name', max_length=128)
 
@@ -21,7 +28,12 @@ class RecipeManager(models.Manager):
         return self.get(name=name)
 
 
-@track_public(context_field=pghistory.ContextForeignKey())
+@track_public(
+    pghistory.InsertEvent(),
+    pghistory.UpdateEvent(),
+    pghistory.ManualEvent('recipe.inspected'),
+    context_field=pghistory.ContextForeignKey(),
+)
 @public_model(allow_copy=False)
 class Recipe(models.Model):
     name = models.CharField('name', max_length=100)
