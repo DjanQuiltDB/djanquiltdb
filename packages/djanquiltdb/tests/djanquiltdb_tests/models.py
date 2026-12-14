@@ -15,7 +15,7 @@ from djanquiltdb.postgresql_backend.base import ShardDatabaseWrapper
 from djanquiltdb.utils import create_schema_on_node, create_template_schema, get_shard_class, use_shard
 from djanquiltdb_tests import ShardingTestCase
 from djanquiltdb_tests.app_config import DummyShard
-from example.models import Organization, ProxyCake, Shard, Type, User
+from example.models import Organization, OrganizationShard, ProxyCake, Shard, Type, User
 
 
 class MakeShardAwareFromDbTestCase(SimpleTestCase):
@@ -268,6 +268,41 @@ class BaseShardTestCase(ShardingTestCase):
         shard.delete()
 
         self.assertFalse(mock_delete_schema.called)
+
+
+class MappingQuerySetTestCase(ShardingTestCase):
+    def setUp(self):
+        super().setUp()
+
+        with mock.patch('djanquiltdb.utils.create_schema_on_node'):
+            self.shard = Shard.objects.create(alias='test_shard', schema_name='test_schema', node_name='default')
+
+        self.acme = OrganizationShard.objects.create(organization_id=1, shard=self.shard, slug='acme')
+        self.globex = OrganizationShard.objects.create(organization_id=2, shard=self.shard, slug='globex')
+
+    def test_for_lookup_reads_the_lookup_field(self):
+        """
+        Case: Call for_lookup('globex') on the mapping model, whose lookup field is slug.
+        Expected: The mapping object whose slug is globex.
+        """
+        self.assertEqual(OrganizationShard.objects.for_lookup('globex'), self.globex)
+
+    def test_for_lookup_of_a_value_that_no_mapping_object_has(self):
+        """
+        Case: Call for_lookup('initech'), a slug that no mapping object has.
+        Expected: DoesNotExist of the mapping model.
+        """
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            OrganizationShard.objects.for_lookup('initech')
+
+    def test_for_lookup_reads_the_mapping_field_when_the_model_has_no_lookup_field(self):
+        """
+        Case: Call for_lookup(2) on the mapping model while its lookup field is its mapping field, as it is when the
+              decorator is not given a lookup field.
+        Expected: The mapping object whose mapping value is 2.
+        """
+        with mock.patch.object(OrganizationShard, 'lookup_field', 'organization_id'):
+            self.assertEqual(OrganizationShard.objects.for_lookup(2), self.globex)
 
 
 class MirroredModelTestCase(ShardingTestCase):

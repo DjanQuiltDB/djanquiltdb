@@ -249,6 +249,64 @@ class MappingModelDecoratorTestCase(ModelTestCase):
                 class Meta:
                     app_label = 'djanquiltdb'
 
+    def test_lookup_field_is_the_mapping_field_by_default(self):
+        """
+        Case: Use shard_mapping_model without a lookup field.
+        Expected: The lookup field of the model is its mapping field.
+        """
+
+        @shard_mapping_model('map_field')
+        class MappingModelWithoutLookupField(models.Model):
+            test_model = True
+
+            shard = models.ForeignKey('example.Shard', verbose_name='shard', on_delete=models.CASCADE)
+            map_field = models.PositiveSmallIntegerField()
+            state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        self.assertEqual(MappingModelWithoutLookupField.lookup_field, 'map_field')
+
+    def test_lookup_field_is_set_on_the_model(self):
+        """
+        Case: Use shard_mapping_model with lookup_field='tenant_slug'.
+        Expected: The lookup field of the model is tenant_slug, and its mapping field is still map_field.
+        """
+
+        @shard_mapping_model('map_field', lookup_field='tenant_slug')
+        class MappingModelWithLookupField(models.Model):
+            test_model = True
+
+            shard = models.ForeignKey('example.Shard', verbose_name='shard', on_delete=models.CASCADE)
+            map_field = models.PositiveSmallIntegerField()
+            tenant_slug = models.SlugField(unique=True)
+            state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        self.assertEqual(MappingModelWithLookupField.lookup_field, 'tenant_slug')
+        self.assertEqual(MappingModelWithLookupField.mapping_field, 'map_field')
+
+    def test_lookup_field_that_the_model_does_not_have(self):
+        """
+        Case: Use shard_mapping_model with a lookup field that the model does not have.
+        Expected: ImproperlyConfigured that names the field.
+        """
+        with self.assertRaisesMessage(ImproperlyConfigured, "missing a field named 'tenant_slug'"):
+
+            @shard_mapping_model('map_field', lookup_field='tenant_slug')
+            class MappingModelWithMissingLookupField(models.Model):
+                test_model = True
+
+                shard = models.ForeignKey('example.Shard', verbose_name='shard', on_delete=models.CASCADE)
+                map_field = models.PositiveSmallIntegerField()
+                state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+                class Meta:
+                    app_label = 'djanquiltdb'
+
     def test_shard_mapping_model_no_state_field(self):
         """
         Case: Use shard_mapping_model on a model that has no state field.

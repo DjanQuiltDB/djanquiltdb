@@ -682,7 +682,60 @@ def public_schema_alias_for_reading(model):
     return ShardOptions.from_alias(router.db_for_read(model)).node_name
 
 
-def get_shard_for(target_value, active_only=True, field=None):
+class MappingValueNotGiven:
+    """
+    The default of the mapping value of ``use_shard_for()`` and ``get_shard_for()``, which tells a call that is given
+    only a lookup value from a call that is given the mapping value None. None is a mapping value that no mapping object
+    has, so entering ``use_shard_for(None)`` raises the DoesNotExist of the mapping model.
+    """
+
+    def __repr__(self):
+        return 'MAPPING_VALUE_NOT_GIVEN'
+
+
+MAPPING_VALUE_NOT_GIVEN = MappingValueNotGiven()
+
+
+def check_that_mapping_values_are_given_once(target_value, lookup):
+    """
+    Raises ValueError unless exactly one of ``target_value``, a mapping value, and ``lookup``, a lookup value, is given.
+    """
+    if (target_value is MAPPING_VALUE_NOT_GIVEN) == (lookup is None):
+        raise ValueError('Give either a mapping value or a lookup value.')
+
+
+def shard_of_mapping_object(mapping_object, active_only):
+    """
+    Returns the shard of ``mapping_object``. When ``active_only`` is True, raises StateException when the mapping object
+    or its shard is not active.
+    """
+    if active_only:
+        if mapping_object.state != State.ACTIVE:
+            raise StateException(
+                'Mapping object {} state is {}'.format(mapping_object, mapping_object.get_state_display()),
+                mapping_object.state,
+            )
+        if mapping_object.shard.state != State.ACTIVE:
+            raise StateException(
+                'Shard {} state is {}'.format(mapping_object.shard, mapping_object.shard.get_state_display()),
+                mapping_object.shard.state,
+            )
+    return mapping_object.shard
+
+
+def mapping_objects_for_reading():
+    """
+    Returns the queryset of the mapping model in the public schema of the node that the router picks to read it, with
+    the shard of each mapping object. Raises ImproperlyConfigured when QUILT_DB has no mapping model.
+    """
+    mapping_model = get_mapping_class()
+    if not mapping_model:
+        raise ImproperlyConfigured('Missing or incorrect type of a setting QUILT_DB["{}"].'.format('MAPPING_MODEL'))
+
+    return mapping_model.objects.using(public_schema_alias_for_reading(mapping_model)).select_related('shard')
+
+
+def get_shard_for(target_value=MAPPING_VALUE_NOT_GIVEN, active_only=True, field=None, *, lookup=None):
     """
     Helper function to easily retrieve a shard object from the mapping value listed in your shard_mapping_model.
 
@@ -692,6 +745,9 @@ def get_shard_for(target_value, active_only=True, field=None):
     :param target_value: Value for mapping_field in your mapping table.
     :param active_only: Set to True if you want an error raised if either the mapping object's state or
         the shard's state are not active.
+    :param field: Name of another field than the mapping field to read ``target_value`` from.
+    :param lookup: Value for the lookup field in your mapping table, instead of ``target_value``. The lookup field is
+        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names another.
 
     :returns: Object from the Shard model.
 
@@ -738,27 +794,16 @@ def get_shard_for(target_value, active_only=True, field=None):
             print(get_shard_for(tenant.uuid, field='tenant_uuid'))  # <class 'myapp.models.Shard'>
 
     """
-    mapping_model = get_mapping_class()
-    if not mapping_model:
-        raise ImproperlyConfigured('Missing or incorrect type of a setting QUILT_DB["{}"].'.format('MAPPING_MODEL'))
+    check_that_mapping_values_are_given_once(target_value, lookup)
 
+    if lookup is not None and field is not None:
+        raise ValueError('Give field only with a mapping value. A lookup value is read by the lookup field.')
+
+    mapping_objects = mapping_objects_for_reading()
     mapping_object = (
-        mapping_model.objects.using(public_schema_alias_for_reading(mapping_model))
-        .select_related('shard')
-        .for_target(target_value, field)
+        mapping_objects.for_lookup(lookup) if lookup is not None else mapping_objects.for_target(target_value, field)
     )
-    if active_only:
-        if mapping_object.state != State.ACTIVE:
-            raise StateException(
-                'Mapping object {} state is {}'.format(mapping_object, mapping_object.get_state_display()),
-                mapping_object.state,
-            )
-        if mapping_object.shard.state != State.ACTIVE:
-            raise StateException(
-                'Shard {} state is {}'.format(mapping_object.shard, mapping_object.shard.get_state_display()),
-                mapping_object.shard.state,
-            )
-    return mapping_object.shard
+    return shard_of_mapping_object(mapping_object, active_only)
 
 
 class use_shard_for(use_shard):
@@ -779,7 +824,13 @@ class use_shard_for(use_shard):
         not enter ``use_shard()`` of the same shard later in that transaction: ``move_shard_to_node`` holds the lock of
         the shard while it waits for the lock of the mapping value, so the two would wait for each other.
 
+    :note: use_shard_for(lookup=...) reads the lookup value when it is entered, takes the lock of its mapping value, and
+        reads the lookup value again under that lock, so that a lookup value that moves to another mapping object in
+        between, such as a renamed slug, enters the shard of the mapping object that has it under the lock.
+
     :param target_value: Value for mapping_field in your mapping table
+    :param lookup: Value for the lookup field in your mapping table, instead of ``target_value``. The lookup field is
+        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names another.
     :param bool active_only_schemas: True by default. Raises a StateException when the mapping table or the shard
         has a non active state.
     :param bool override_class_method_use_shard: False by default. Skips using use_shard in model methods by default.
@@ -829,17 +880,27 @@ class use_shard_for(use_shard):
             with use_shard_for('acme'):
                 ...  # Do things on the shard of the tenant acme
 
+        With an internal id as the mapping field and a slug as the lookup field, as in
+        ``@shard_mapping_model(mapping_field='tenant_id', lookup_field='tenant_slug')``:
+
+        .. code-block:: python
+
+            with use_shard_for(lookup='acme'):
+                ...  # Do things on the shard of the tenant whose slug is acme
+
     """
 
-    def __init__(self, target_value, **kwargs):
+    def __init__(self, target_value=MAPPING_VALUE_NOT_GIVEN, *, lookup=None, **kwargs):
         if not get_mapping_class():
             raise ImproperlyConfigured('Missing or incorrect type of a setting QUILT_DB["{}"].'.format('MAPPING_MODEL'))
 
+        check_that_mapping_values_are_given_once(target_value, lookup)
+
         # Mark that a use_shard context manager activates these options.
         kwargs['use_shard'] = True
-        kwargs['mapping_value'] = target_value
         self._kwargs = kwargs
         self.target_value = target_value
+        self.lookup = lookup
         # The options of the shard of the mapping value, which this context sets when it is entered.
         self.options = None
 
@@ -872,11 +933,17 @@ class use_shard_for(use_shard):
         takes_locks = self._kwargs.get('lock', True)
 
         try:
-            if takes_locks:
-                self.take_lock_of_mapping_value(checks_that_the_shard_is_active)
+            if self.lookup is None:
+                mapping_value = self.target_value
 
-            shard = get_shard_for(self.target_value, active_only=checks_that_the_shard_is_active)
-            self.options = ShardOptions.from_shard(shard, **self._kwargs)
+                if takes_locks:
+                    self.take_lock_of_mapping_value(mapping_value, checks_that_the_shard_is_active)
+
+                shard = get_shard_for(mapping_value, active_only=checks_that_the_shard_is_active)
+            else:
+                mapping_value, shard = self.read_lookup_value(checks_that_the_shard_is_active, takes_locks)
+
+            self.options = ShardOptions.from_shard(shard, **{**self._kwargs, 'mapping_value': mapping_value})
 
             if takes_locks:
                 self.take_lock_of_shard_without_waiting(shard, checks_that_the_shard_is_active)
@@ -886,15 +953,46 @@ class use_shard_for(use_shard):
 
         return self.finish_entry(state_was_checked=checks_that_the_shard_is_active)
 
-    def take_lock_of_mapping_value(self, checks_that_the_shard_is_active):
+    def read_lookup_value(self, checks_that_the_shard_is_active, takes_locks):
         """
-        Takes the shared lock of the mapping value on the node where the mapping table is read and waits for it, unless
+        Returns the mapping value and the shard of the mapping object that has the lookup value ``self.lookup``.
+
+        The lock is keyed by the mapping value, which this context does not know until it reads the lookup value. It
+        reads the lookup value once to get the mapping value, takes the lock of that mapping value, and reads the lookup
+        value again under the lock. When the lookup value has moved to another mapping object in between, such as a
+        slug that was renamed, it releases the lock and starts again with the mapping value that it read under the lock.
+        Inside a transaction, the lock is transaction-scoped and ``release_lock()`` leaves it, so this context keeps the
+        shared lock of the first mapping value until the transaction ends. When ``takes_locks`` is False, it reads the
+        lookup value once.
+        """
+        from djanquiltdb.maintenance import mapping_value_of  # Prevent cyclic imports
+
+        mapping_object = mapping_objects_for_reading().for_lookup(self.lookup)
+
+        if takes_locks:
+            while True:
+                mapping_value = mapping_value_of(mapping_object)
+                self.take_lock_of_mapping_value(mapping_value, checks_that_the_shard_is_active)
+                mapping_object = mapping_objects_for_reading().for_lookup(self.lookup)
+
+                if mapping_value_of(mapping_object) == mapping_value:
+                    break
+
+                self.release_lock()
+
+        return mapping_value_of(mapping_object), shard_of_mapping_object(
+            mapping_object, checks_that_the_shard_is_active
+        )
+
+    def take_lock_of_mapping_value(self, mapping_value, checks_that_the_shard_is_active):
+        """
+        Takes the shared lock of ``mapping_value`` on the node where the mapping table is read and waits for it, unless
         the connection of a node holds it for an entered use_shard that read the shard while it held that lock.
         """
         if not entered_use_shards_hold_lock_of_mapping_value(
-            self.target_value, only_if_the_state_was_checked=checks_that_the_shard_is_active
+            mapping_value, only_if_the_state_was_checked=checks_that_the_shard_is_active
         ):
-            self.take_locks_on_node(node_where_mapping_table_is_read(), [mapping_lock_key(self.target_value)])
+            self.take_locks_on_node(node_where_mapping_table_is_read(), [mapping_lock_key(mapping_value)])
 
     def take_lock_of_shard_without_waiting(self, shard, checks_that_the_shard_is_active):
         """

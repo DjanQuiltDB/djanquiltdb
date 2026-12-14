@@ -243,7 +243,7 @@ def single_node_unsharded_model(node):
     return configure
 
 
-def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
+def shard_mapping_model(mapping_field, route_to_primary_db=True, lookup_field=None):  # noqa: C901
     """
     A decorator for marking a model that maps shards and their content.
     This model will hold the foreignkey to the appropriate Shard model.
@@ -257,6 +257,10 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
     :param route_to_primary_db: The mapping model is mirrored, so it is always written on the primary node. This
         argument decides where it is read: on the primary node when ``True``, the default, and on the active node when
         ``False``.
+    :param lookup_field: Name of the field that people find a tenant by, such as its slug, when the mapping field has
+        another value, such as an internal id. ``use_shard_for(lookup=...)``, ``get_shard_for(lookup=...)`` and
+        ``MappingQuerySet.for_lookup()`` read this field. Give it a field that is unique. It is the mapping field when
+        it is not given.
 
     :note: Some fields are required to use this model:
 
@@ -337,14 +341,18 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
                     )
                 )
 
-        try:
-            cls._meta.get_field(mapping_field)
-        except FieldDoesNotExist:
-            raise ImproperlyConfigured(
-                "{} model is missing a field named '{}'. Yet it is given as the mapping field.".format(
-                    cls.__name__, mapping_field
+        for field_name, role in ((mapping_field, 'mapping field'), (lookup_field, 'lookup field')):
+            if field_name is None:
+                continue
+
+            try:
+                cls._meta.get_field(field_name)
+            except FieldDoesNotExist:
+                raise ImproperlyConfigured(
+                    "{} model is missing a field named '{}'. Yet it is given as the {}.".format(
+                        cls.__name__, field_name, role
+                    )
                 )
-            )
 
         try:
             state_field = cls._meta.get_field('state')
@@ -380,6 +388,7 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
             shard_mapping_models = True
 
         cls.mapping_field = mapping_field
+        cls.lookup_field = lookup_field or mapping_field
         cls.route_to_primary_db = route_to_primary_db
         return cls
 
