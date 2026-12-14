@@ -93,7 +93,7 @@ Utilities
    :exclude-members: copy_for_one_call, read_shard_after_locking, check_shard_after_locking, acquire_lock,
       take_locks_on_node, try_to_take_lock_on_node, release_lock, add_its_locks_to_counts,
       remove_its_session_locks_from_counts, start_entry, finish_entry, take_lock_of_mapping_value,
-      take_lock_of_shard_without_waiting
+      take_lock_of_shard_without_waiting, read_lookup_value
 
 
 Migration operations

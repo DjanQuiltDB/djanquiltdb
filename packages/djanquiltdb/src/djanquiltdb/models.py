@@ -41,6 +41,14 @@ class MappingQuerySet(models.QuerySet):
 
         return self.get(**{field: target_value})
 
+    def for_lookup(self, lookup_value):
+        """
+        Returns the single mapping for ``lookup_value``, looked up on the model's ``lookup_field``, which is the mapping
+        field unless ``@shard_mapping_model(lookup_field=...)`` names another. Raises the model's ``DoesNotExist`` when
+        there is none.
+        """
+        return self.for_target(lookup_value, self.model.lookup_field)
+
     def for_shard(self, shard):
         """Every mapping pointing at ``shard``."""
         return self.filter(shard_id=shard.id)

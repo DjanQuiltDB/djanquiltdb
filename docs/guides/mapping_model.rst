@@ -15,7 +15,9 @@ Why a mapping model
   there are; the mapping model knows which tenant is on which of them.
 * **Tenants are found by a value of their own.** Code enters the shard of a tenant with its mapping value, such as the
   slug of the tenant from the URL, a subdomain or the login form: ``use_shard_for('acme')``. It never needs the id of a
-  shard, which says where data is stored, not whose data it is.
+  shard, which says where data is stored, not whose data it is. When the mapping value is an internal id instead, a
+  second field of the mapping model, such as the slug, can find the tenant: ``use_shard_for(lookup='acme')`` (see
+  :ref:`lookup_field`).
 * **A tenant can move.** ``move_data_to_shard`` moves the data of one tenant to another shard, and points its row at
   that shard. Code finds the tenant by the same slug before and after the move.
 * **Each tenant has a state.** A move puts the row of the tenant in maintenance while it runs, and the other tenants of
@@ -86,6 +88,38 @@ the schemas of the shards. The mapping field can be a foreign key to a public or
 ``use_shard_for()`` and ``get_shard_for()`` then take a model instance as well as the value that the field stores: the
 primary key of the instance, or the field that ``to_field`` names on the foreign key.
 
+.. _lookup_field:
+
+The lookup field
+~~~~~~~~~~~~~~~~
+
+Sometimes the mapping value cannot be the slug. For example, the mapping value ends up in sessions and tokens, where a
+tenant must keep the same value when it changes its slug. Then make an internal id the mapping field, and name the slug
+as the lookup field of the mapping model::
+
+    @mirrored_model()
+    @shard_mapping_model(mapping_field='tenant_id', lookup_field='tenant_slug')
+    class TenantShard(models.Model):
+        shard = models.ForeignKey('myapp.Shard', on_delete=models.CASCADE)
+        tenant_id = models.UUIDField(unique=True)
+        tenant_slug = models.SlugField(unique=True)
+        state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+        objects = MappingQuerySet.as_manager()
+
+        class Meta:
+            app_label = 'myapp'
+
+Code that knows the id keeps using it, and code that only has the slug, such as a login form, passes it as ``lookup``::
+
+    with use_shard_for(lookup=form.cleaned_data['tenant_slug']):
+        user = authenticate(request, username=username, password=password)
+
+``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too. Give the lookup
+field a unique field. Without
+``lookup_field``, the lookup field is the mapping field, so ``use_shard_for(lookup='acme')`` and
+``use_shard_for('acme')`` find the same row.
+
 .. _route_to_primary_db:
 
 ``route_to_primary_db``
@@ -117,7 +151,8 @@ Finding and entering the shard of a value
 is in maintenance, unless ``active_only_schemas=False`` (``active_only=False`` for ``get_shard_for()``), and the
 ``DoesNotExist`` of the mapping model when the table has no row for the value. ``use_shard_for()`` reads the row when it
 is entered, so it raises these exceptions when it is entered, not when it is constructed. ``get_shard_for(value,
-field=...)`` looks up the row on another unique field of the mapping model than the mapping field.
+field=...)`` looks up the row on another unique field of the mapping model than the mapping field. Both take
+``lookup=`` instead of a mapping value to look up the row on the lookup field (see :ref:`lookup_field`).
 
 ``ShardOptions.from_shard(shard, check_active_mapping_values=True)`` refuses a shard that has a row in maintenance,
 also when the shard itself is active.
@@ -132,6 +167,7 @@ The queryset
 ``MappingQuerySet`` adds these methods to the manager of the mapping model:
 
 * ``for_target(value, field=None)``: the row of a mapping value, looked up on the mapping field or on ``field``.
+* ``for_lookup(value)``: the row of a lookup value, looked up on the lookup field.
 * ``for_shard(shard)``: the rows of a shard.
 * ``in_maintenance()``: the rows that are in maintenance, or whose shard is.
 * ``active()``: the rows that are active, and whose shard is active.
@@ -149,6 +185,11 @@ mapping value has the value that the mapping field stores, so a model instance a
 lock, and so do two spellings of the same value, such as ``'007'`` and 7 for an integer field, or a UUID in upper case
 and in lower case. The move commands take the exclusive lock of a mapping value on every node, so every node has to be
 reachable while they run.
+
+``use_shard_for(lookup=...)`` does not know the mapping value until it reads the row of the lookup value. It reads the
+row once to find the mapping value, takes the lock of that mapping value, and reads the row again under the lock. When
+the lookup value has moved to another row in between, such as a slug that was renamed, it releases the lock and starts
+again with the mapping value of that row.
 
 ``use_shard_for()`` takes the lock of the mapping value first, and then reads the row of its value, once. The move
 commands take the exclusive locks of what they change, so they wait for the ``use_shard_for()`` contexts that are

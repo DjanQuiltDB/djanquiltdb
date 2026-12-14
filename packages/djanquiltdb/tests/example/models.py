@@ -44,7 +44,7 @@ class Shard(BaseShard):
 
 # mapping table
 @mirrored_model()
-@shard_mapping_model(mapping_field='organization_id')
+@shard_mapping_model(mapping_field='organization_id', lookup_field='slug')
 class OrganizationShard(models.Model):
     shard = models.ForeignKey('example.Shard', on_delete=models.CASCADE)
     organization_id = models.PositiveSmallIntegerField()
