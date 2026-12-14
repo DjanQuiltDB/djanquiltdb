@@ -251,3 +251,50 @@ class UnshardedContextOnTheSecondNodeTestCase(OverrideMirroredRoutingMixin, Shar
                 proofer = Proofer.objects.create(name='annex')
 
             self.assertEqual(ProoferEvent.objects.get(pgh_obj_id=proofer.pk).pgh_context, {'baked_by': 'ann'})
+
+    def test_a_manual_event_of_a_mirrored_model_is_stored_where_the_router_writes_the_row(self):
+        """
+        Case: On the second node, inside a context, pghistory.create_event writes a manual event of a Kitchen, without a
+              using argument. Its event model has a foreign key to the Context table, so pghistory writes the event
+              through its own SQL compiler, on the connection that it is given.
+        Expected: The event is stored on the second node, where OverrideMirroredRoutingMixin lets the router write the
+                  Kitchen, with the context. The primary node has no manual event.
+        """
+        from unsharded_context_example.models import Kitchen, KitchenEvent
+
+        with use_shard(node_name='other'):
+            kitchen = Kitchen.objects.create(name='annex')
+
+            with pghistory.context(baked_by='ann'):
+                pghistory.create_event(kitchen, label='kitchen.inspected')
+
+            event = KitchenEvent.objects.get(pgh_label='kitchen.inspected')
+
+            self.assertEqual(event.pgh_obj_id, kitchen.pk)
+            self.assertEqual(event.pgh_context.metadata, {'baked_by': 'ann'})
+
+        with use_shard(node_name='default'):
+            self.assertFalse(KitchenEvent.objects.filter(pgh_label='kitchen.inspected').exists())
+
+    def test_a_manual_event_of_a_public_model_is_stored_in_the_public_schema_of_the_active_node(self):
+        """
+        Case: On the second node, inside a context, pghistory.create_event writes a manual event of a Recipe, a public
+              model, without a using argument. Its event model has a foreign key to the Context table.
+        Expected: The event is stored in the public schema of the second node, where the Recipe is, with the context.
+                  The primary node has no manual event.
+        """
+        from unsharded_context_example.models import Recipe, RecipeEvent
+
+        with use_shard(node_name='other'):
+            recipe = Recipe.objects.create(name='sourdough')
+
+            with pghistory.context(baked_by='ann'):
+                pghistory.create_event(recipe, label='recipe.inspected')
+
+            event = RecipeEvent.objects.get(pgh_label='recipe.inspected')
+
+            self.assertEqual(event.pgh_obj_id, recipe.pk)
+            self.assertEqual(event.pgh_context.metadata, {'baked_by': 'ann'})
+
+        with use_shard(node_name='default'):
+            self.assertFalse(RecipeEvent.objects.filter(pgh_label='recipe.inspected').exists())

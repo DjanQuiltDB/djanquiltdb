@@ -447,3 +447,53 @@ class Pudding(models.Model):
 
     class Meta:
         app_label = 'example'
+
+
+class GlazeManager(models.Manager):
+    def get_by_natural_key(self, code):
+        return self.get(code=code)
+
+
+@public_model(allow_copy=True)
+class Glaze(models.Model):
+    """A public model whose natural key is one field that can be NULL."""
+
+    code = models.CharField('code', max_length=32, null=True)
+
+    objects = GlazeManager()
+
+    class Meta:
+        app_label = 'example'
+        unique_together = [['code']]
+
+    def natural_key(self):
+        return (self.code,)
+
+
+@sharded_model()
+class Doughnut(models.Model):
+    """A sharded model with a foreign key to Glaze."""
+
+    name = models.CharField('name', max_length=64)
+    glaze = models.ForeignKey('Glaze', on_delete=models.DO_NOTHING, null=True)
+
+    class Meta:
+        app_label = 'example'
+
+
+@sharded_model()
+class Layer(models.Model):
+    """A sharded model with a foreign key to itself, so that two rows can refer to each other."""
+
+    name = models.CharField('name', max_length=64)
+    below = models.ForeignKey('self', on_delete=models.CASCADE, null=True, related_name='above')
+
+    class Meta:
+        app_label = 'example'
+
+
+@sharded_model()
+class ProxyLayer(Layer):
+    class Meta:
+        proxy = True
+        app_label = 'example'

@@ -68,9 +68,11 @@ Purging data
 the source shard of a ``move_data_to_shard --no-delete``. The plugin takes part in the purge as it does in a move:
 
 * once the rows are collected, the plugin keeps only the events whose ``pgh_obj`` is a purged row;
-* the command deletes the rows inside ``pgtrigger.ignore()``, so no delete event is recorded for them;
-* after the rows are deleted, the plugin deletes the events of the purged rows. Those are the events whose ``pgh_obj``
-  is a purged row, and for an event model without ``pgh_obj``, the events with a snapshot that points at a purged row.
+* before the rows are deleted, the plugin deletes the events of the purged rows. Those are the events whose
+  ``pgh_obj`` is a purged row, and for an event model without ``pgh_obj``, the events with a snapshot that points at a
+  purged row. A snapshot of a foreign key with ``to_field`` holds the value of that field, and the plugin matches it
+  against the values of the purged rows;
+* the command deletes the rows inside ``pgtrigger.ignore()``, so no delete event is recorded for them.
 
 When the event model has a ``pgh_obj``, the events of a row that was deleted before the purge, or that belongs to
 another root object, stay in the shard.

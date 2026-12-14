@@ -3,6 +3,17 @@ from django.db.models.deletion import Collector
 from django.db.models.deletion import get_candidate_relations_to_delete as get_candidate_relations_to_collect
 
 
+def key_collected_rows_by_concrete_model(collector):
+    """
+    Moves the collected rows of each proxy model in collector.data to the key of its concrete model. A collector keys
+    the rows by their class, so a root object of a proxy is under the proxy, and the rows that it reaches through
+    foreign keys are under their concrete models. A row that is under both keys ends up once under its concrete model,
+    because Django compares model instances by their concrete model and primary key.
+    """
+    for model in [model for model in collector.data if model._meta.proxy]:
+        collector.data[model._meta.concrete_model].update(collector.data.pop(model))
+
+
 class SimpleCollector(Collector):
     """
     Simple collector does basically the same as the default Django collector, but also follows the on delete SET NULL

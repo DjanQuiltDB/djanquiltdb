@@ -14,7 +14,7 @@ from django.db import IntegrityError, connections
 from django.db.models.signals import post_delete, pre_delete
 
 from djanquiltdb import ShardingMode, State
-from djanquiltdb.collector import SimpleCollector
+from djanquiltdb.collector import SimpleCollector, key_collected_rows_by_concrete_model
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
     acquire_exclusive_lock_of_mapping_value_on_every_node,
@@ -128,6 +128,7 @@ class Command(BaseCommand):
         self.reuse_data = options['reuse_simple_collector_for_delete']
         self.root_object_id = options['root_object_id']
         self.old_source_state = {}  # Used to keep track of the old source states
+        self.pk_set_of_copied_rows = None
 
         self.model_name = options['model_name']
         source_shard_alias = options['source_shard_alias']
@@ -186,6 +187,7 @@ class Command(BaseCommand):
             ):
                 run_plugin_hooks('move_data_to_shard.pre_copy', self, pk_set)
                 model_fields = self.copy_data(pk_set=pk_set)
+                self.pk_set_of_copied_rows = pk_set
                 self.reset_sequencers(data=data)
 
                 if not self.confirm_data_integrity(pk_set=pk_set, model_fields=model_fields, options=options):
@@ -281,6 +283,7 @@ class Command(BaseCommand):
 
             # Collect the data
             collector.collect(objects)
+            key_collected_rows_by_concrete_model(collector)
 
             # And make sure we only collect data from sharded models
             for model in list(collector.data.keys()):
@@ -461,7 +464,7 @@ class Command(BaseCommand):
             self.print('Validation artifacts can be found in: {}'.format(gettempdir()))
             return self.validate_data_integrity(pk_set=pk_set, model_fields=model_fields, temp_dir=None)
 
-    def delete_data(self, collector, pk_set):
+    def delete_data(self, collector, pk_set=None):
         """
         Delete the copied rows from the source shard, with the pre_delete and post_delete hooks of the plugins around
         the delete.
@@ -469,11 +472,19 @@ class Command(BaseCommand):
         Only the rows in pk_set are deleted, which are the rows that were copied. Django's collector finds the rows to
         delete again, and would also delete a row that a post_collect hook left out of the copy. When such a row still
         refers to a deleted row through a foreign key with a constraint, the transaction of the move fails instead.
+        Without pk_set, the rows that the command copied are deleted, and the hooks receive their primary keys. When the
+        command has not copied any rows, it raises TypeError.
 
         The delete and the hooks run with pre_delete and post_delete disconnected, the way purge_shard_data does: the
         rows deleted here were just copied to the target shard, so a handler cleaning up external resources keyed by
         them would destroy things the moved copy still references.
         """
+        if pk_set is None:
+            pk_set = getattr(self, 'pk_set_of_copied_rows', None)
+
+        if pk_set is None:
+            raise TypeError('delete_data() needs pk_set when the command has not copied any rows.')
+
         for model, instances in list(collector.data.items()):
             copied_pks = set(pk_set.get(model, ()))
             collector.data[model] = {instance for instance in instances if instance.pk in copied_pks}

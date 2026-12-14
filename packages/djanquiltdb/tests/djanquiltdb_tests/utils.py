@@ -97,7 +97,10 @@ from example.models import (
     CakeType,
     CoatingType,
     DetailedReport,
+    Doughnut,
     Flavour,
+    Glaze,
+    Layer,
     MirroredUser,
     Note,
     Organization,
@@ -2603,6 +2606,8 @@ class CreateTemplateSchemaTestCase(ShardingTestCase):
                 'example_report',
                 'example_detailedreport',
                 'example_pudding',
+                'example_doughnut',
+                'example_layer',
                 'example_user_cake',
                 'example_statement_type',
             ],
@@ -2999,7 +3004,19 @@ class GetAllShardedModels(ShardingTestCase):
         ):
             self.assertCountEqual(
                 get_all_sharded_models(),
-                [User, Statement, Suborganization, Cake, QuiltSession, Report, DetailedReport, Pudding, Note],
+                [
+                    User,
+                    Statement,
+                    Suborganization,
+                    Cake,
+                    QuiltSession,
+                    Report,
+                    DetailedReport,
+                    Pudding,
+                    Note,
+                    Doughnut,
+                    Layer,
+                ],
             )
 
     @mock.patch('djanquiltdb.utils.get_model_sharding_mode')
@@ -3048,6 +3065,8 @@ class GetAllShardedModels(ShardingTestCase):
                 "<class 'example.models.Report'>",
                 "<class 'example.models.DetailedReport'>",
                 "<class 'example.models.Pudding'>",
+                "<class 'example.models.Doughnut'>",
+                "<class 'example.models.Layer'>",
             ],
         )
 
@@ -3072,6 +3091,9 @@ class GetAllShardedModels(ShardingTestCase):
                 "<class 'example.models.Report'>",
                 "<class 'example.models.DetailedReport'>",
                 "<class 'example.models.Pudding'>",
+                "<class 'example.models.Doughnut'>",
+                "<class 'example.models.Layer'>",
+                "<class 'example.models.ProxyLayer'>",  # This is a proxy model
             ],
         )
 
@@ -3166,7 +3188,7 @@ class GetAllPublicModels(ShardingTestCase):
         """
         with override_settings(QUILT_DB={'OVERRIDE_SHARDING_MODE': {('example', 'mirroreduser'): ShardingMode.PUBLIC}}):
             self.assertCountEqual(
-                get_all_public_models(), [SuperType, MirroredUser, CakeType, CoatingType, Flavour, Sprinkle]
+                get_all_public_models(), [SuperType, MirroredUser, CakeType, CoatingType, Flavour, Sprinkle, Glaze]
             )
 
     def test_with_override_archived_models(self):
@@ -3184,7 +3206,7 @@ class GetAllPublicModels(ShardingTestCase):
                 }
             }
         ):
-            self.assertCountEqual(get_all_public_models(), [SuperType, CakeType, CoatingType, Flavour, Sprinkle])
+            self.assertCountEqual(get_all_public_models(), [SuperType, CakeType, CoatingType, Flavour, Sprinkle, Glaze])
 
     @mock.patch('djanquiltdb.utils.get_model_sharding_mode')
     def test(self, mock_get_model_sharding_mode):
@@ -3213,6 +3235,7 @@ class GetAllPublicModels(ShardingTestCase):
                 "<class 'example.models.CoatingType_super_type'>",
                 "<class 'example.models.Flavour'>",
                 "<class 'example.models.Sprinkle'>",
+                "<class 'example.models.Glaze'>",
             ],
         )  # This is an auto-created model
 
@@ -3233,6 +3256,7 @@ class GetAllPublicModels(ShardingTestCase):
                 "<class 'example.models.CoatingType'>",
                 "<class 'example.models.Flavour'>",
                 "<class 'example.models.Sprinkle'>",
+                "<class 'example.models.Glaze'>",
             ],
         )
 
@@ -3250,7 +3274,18 @@ class GetAllPublicSchemaModels(ShardingTestCase):
         with override_settings(QUILT_DB={'OVERRIDE_SHARDING_MODE': {('example', 'mirroreduser'): ShardingMode.PUBLIC}}):
             self.assertCountEqual(
                 get_all_public_schema_models(),
-                [Shard, OrganizationShard, SuperType, Type, MirroredUser, CakeType, CoatingType, Flavour, Sprinkle],
+                [
+                    Shard,
+                    OrganizationShard,
+                    SuperType,
+                    Type,
+                    MirroredUser,
+                    CakeType,
+                    CoatingType,
+                    Flavour,
+                    Sprinkle,
+                    Glaze,
+                ],
             )
 
     def test_with_override_archived_models(self):
@@ -3270,7 +3305,7 @@ class GetAllPublicSchemaModels(ShardingTestCase):
         ):
             self.assertCountEqual(
                 get_all_public_schema_models(),
-                [Shard, OrganizationShard, SuperType, MirroredUser, CakeType, CoatingType, Flavour, Sprinkle],
+                [Shard, OrganizationShard, SuperType, MirroredUser, CakeType, CoatingType, Flavour, Sprinkle, Glaze],
             )
 
     @mock.patch('djanquiltdb.utils.get_model_sharding_mode')
@@ -3305,6 +3340,7 @@ class GetAllPublicSchemaModels(ShardingTestCase):
                 "<class 'example.models.CoatingType_super_type'>",
                 "<class 'example.models.Flavour'>",
                 "<class 'example.models.Sprinkle'>",
+                "<class 'example.models.Glaze'>",
             ],
         )  # This is an auto-created model
 
@@ -3330,6 +3366,7 @@ class GetAllPublicSchemaModels(ShardingTestCase):
                 "<class 'example.models.CoatingType'>",
                 "<class 'example.models.Flavour'>",
                 "<class 'example.models.Sprinkle'>",
+                "<class 'example.models.Glaze'>",
             ],
         )
 
