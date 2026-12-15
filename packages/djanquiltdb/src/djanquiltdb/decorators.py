@@ -266,7 +266,7 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True, lookup_field=No
 
         * shard: ForeignKey to the Sharding model.
         * state: Single length char field with utils.States as options.
-        * a field that is listed as the 'mapping_field' as argument to the decorator
+        * a field that is listed as the 'mapping_field' as argument to the decorator, which must be unique
 
     :note: This decorator does not determine the sharding mode for this model. Decorate the model with
         ``@mirrored_model()`` too, so that every node has the mapping table.

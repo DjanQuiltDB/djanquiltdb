@@ -486,6 +486,59 @@ def check_shard_and_mapping_models_are_mirrored(app_configs, **kwargs):
     return errors
 
 
+def fields_are_unique_together(model, field_names):
+    """
+    Returns whether no two rows of ``model`` can have the same values in all of ``field_names``: one of them is unique
+    (which includes the primary key and a OneToOneField), or the fields of an entry of unique_together or of a
+    UniqueConstraint without a condition are among them.
+    """
+    field_names = set(field_names)
+
+    if any(model._meta.get_field(field_name).unique for field_name in field_names):
+        return True
+
+    unique_sets = [set(fields) for fields in model._meta.unique_together]
+    unique_sets += [set(constraint.fields) for constraint in model._meta.total_unique_constraints if constraint.fields]
+
+    return any(unique_set <= field_names for unique_set in unique_sets)
+
+
+_MAPPING_FIELD_NOT_UNIQUE_HINT = (
+    'use_shard_for() and get_shard_for() read one row of the mapping table for a mapping value, so two rows with the '
+    'same mapping value make them fail. Declare the field with unique=True, make it a OneToOneField, or add a '
+    'UniqueConstraint on it.'
+)
+
+
+@checks.register(checks.Tags.models)
+def check_mapping_and_lookup_fields_are_unique(app_configs, **kwargs):
+    """
+    Reports the mapping model when its mapping field is not unique. When ``app_configs`` is given, the mapping model is
+    only checked when it is a model of one of those apps.
+    """
+    mapping_model = get_mapping_class()
+
+    if mapping_model is None:
+        return []
+
+    if app_configs is not None and mapping_model._meta.app_label not in {config.label for config in app_configs}:
+        return []
+
+    if fields_are_unique_together(mapping_model, [mapping_model.mapping_field]):
+        return []
+
+    return [
+        checks.Error(
+            "The mapping field '{}' of the mapping model {} is not unique.".format(
+                mapping_model.mapping_field, mapping_model._meta.label
+            ),
+            hint=_MAPPING_FIELD_NOT_UNIQUE_HINT,
+            obj=mapping_model,
+            id='djanquiltdb.E011',
+        )
+    ]
+
+
 _NOT_ASYNC_SAFE_HINT = (
     'DjanQuiltDB is not async-safe: it keeps the active shard per thread, and async code runs its queries in another '
     'thread than the one it entered the shard in. {} Enter shards only inside sync_to_async or database_sync_to_async, '
