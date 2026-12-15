@@ -2,15 +2,15 @@
 API reference
 =============
 
-Once the plugin is installed, its API is served from inside ``djanquiltdb`` itself: the task decorators from
-``djanquiltdb.decorators.celery``, the task classes and the Celery app class from ``djanquiltdb.base.celery``, and the fan-out helpers, the
-exceptions and the name of the target header from ``djanquiltdb.utils.celery``. The decorators are served only as
-``djanquiltdb.decorators.celery``, and not as ``djanquiltdb.decorators``, so that a call site names the plugin. Both
-ways of importing are supported::
+Once the plugin is installed, its API is served from inside ``djanquiltdb`` itself: the Celery app class and the task
+classes from ``djanquiltdb.base.celery``, the task decorators from ``djanquiltdb.decorators.celery``, and the fan-out
+helpers, the exceptions and the name of the target header from ``djanquiltdb.utils.celery``. The decorators are served
+only as ``djanquiltdb.decorators.celery``, and not as ``djanquiltdb.decorators``, so that a call site names the plugin.
+Both ways of importing are supported::
 
+    from djanquiltdb.base.celery import QuiltCelery, QuiltTask
     from djanquiltdb.decorators import celery            # the namespace, for @celery.shared_task_for_shard
     from djanquiltdb.decorators.celery import shared_task_for_shard  # the decorator, imported by name
-    from djanquiltdb.base.celery import QuiltTask
     from djanquiltdb.utils.celery import TaskQuiltError
 
 The same names can also be imported from ``djanquiltdb_plugin_celery``, the distribution package. A type checker or an
@@ -18,13 +18,27 @@ IDE cannot follow the served namespaces, so point it at the modules that define 
 ``.decorators``, ``.tasks`` for the task classes, ``.targets`` for the exceptions and the header name, and ``.utils``.
 
 
+.. _celery-app-classes:
+
+The Celery app class
+====================
+
+.. currentmodule:: djanquiltdb.base.celery
+
+The ``task_for_*`` methods of a ``QuiltCelery`` app create a task of that app, as ``app.task()`` does. The decorators in
+the next section create the same tasks as shared tasks (see :doc:`tasks`).
+
+.. autoclass:: QuiltCelery
+    :members: task_for_shard, task_for_node, task_for_active_shard, task_for_every_shard, task_for_every_node
+
+
 Task decorators
 ===============
 
 .. currentmodule:: djanquiltdb.decorators.celery
 
-The decorators wrap ``celery.shared_task()``, which their names say. The ``task_for_*`` methods of
-:class:`~djanquiltdb.base.celery.QuiltCelery` create a task of one Celery app instead, see :ref:`celery-app-classes`.
+The decorators wrap ``celery.shared_task()``, which their names say, and create a shared task. The methods in the
+previous section create the same tasks as tasks of one app.
 
 .. autofunction:: shared_task_for_shard
 
@@ -84,14 +98,3 @@ class of the Celery app, see :doc:`installation`. A task class of your own that 
         apply_async_on_commit_for_node
 
 .. autoclass:: TaskSenderForTarget
-
-
-.. _celery-app-classes:
-
-The Celery app class
-====================
-
-.. currentmodule:: djanquiltdb.base.celery
-
-.. autoclass:: QuiltCelery
-    :members: task_for_shard, task_for_node, task_for_active_shard, task_for_every_shard, task_for_every_node
