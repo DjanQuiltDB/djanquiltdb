@@ -22,9 +22,11 @@ a task of that app:
     app.config_from_object('django.conf:settings', namespace='CELERY')
     app.autodiscover_tasks()
 
-The plugin creates a task in the two ways that Celery does. The ``shared_task_for_*`` decorators create a shared task,
-as ``celery.shared_task()`` does, and work with any Celery app, also a plain ``Celery`` app. The ``task_for_*`` methods
-of a ``QuiltCelery`` app create a task of that app, as ``app.task()`` does. :doc:`tasks` describes how the two differ.
+The plugin creates a task in the two ways that Celery does. The ``task_for_*`` methods of a ``QuiltCelery`` app create a
+task of that app, as ``app.task()`` does. The ``shared_task_for_*`` decorators create a shared task, as
+``celery.shared_task()`` does, and work with any Celery app, also a plain ``Celery`` app. Create the tasks of your
+project with the methods, and use the decorators only in code that cannot import the app, such as a reusable app.
+:doc:`tasks` describes how the two differ.
 
 A ``QuiltCelery`` app has Celery's ``DjangoTask`` as its task class, as a plain ``Celery`` app in a Django project has,
 unless the arguments of the app or a class of the app set a task class of their own. Celery's Django fixup gives
@@ -42,10 +44,10 @@ well:
 The plugin combines :class:`~djanquiltdb.base.celery.QuiltTask` with that class, with the methods of ``QuiltTask``
 first, because they send and enter the target of the task. ``QuiltTask`` inherits from ``DjangoTask``, so a task of the
 plugin is a ``DjangoTask`` also when the task class of the app is not. Each app combines ``QuiltTask`` with its own task
-class when it registers the task, for a shared task and for a task of one app alike, so a ``tasks`` module that is
+class when it registers the task, for a task of one app and for a shared task alike, so a ``tasks`` module that is
 imported before the Celery app of the project is created gets the task class of that app as well.
 ``QUILT_CELERY['TASK_BASE']``, below, names a base class for every task of the plugin instead, and the ``base`` of a
-decorator takes precedence over both.
+method or a decorator takes precedence over both.
 
 The plugin requires Celery 5.6 or a newer 5.x release. Its tests run a worker with the solo pool in a thread of the test
 process. The active shard is local to the thread, and each task enters its shard itself, so a worker with the prefork or
