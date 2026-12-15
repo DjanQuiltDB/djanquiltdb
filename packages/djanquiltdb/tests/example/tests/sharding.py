@@ -29,7 +29,9 @@ class ShardingExampleTestCase(ShardingTestCase):
             )
 
         with use_shard(self.shard2):
-            self.org2 = Organization.objects.create(name='The Rebel Alliance')
+            # Each shard numbers its organizations from 1, and the mapping table needs a different organization id for
+            # each organization.
+            self.org2 = Organization.objects.create(id=2, name='The Rebel Alliance')
             self.user2 = User.objects.create(
                 name='Mon Mothma', email='m.mothma@alliance.sw', organization=self.org2, type=self.type1
             )

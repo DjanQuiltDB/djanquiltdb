@@ -47,7 +47,7 @@ class Shard(BaseShard):
 @shard_mapping_model(mapping_field='organization_id', lookup_field='slug')
 class OrganizationShard(models.Model):
     shard = models.ForeignKey('example.Shard', on_delete=models.CASCADE)
-    organization_id = models.PositiveSmallIntegerField()
+    organization_id = models.PositiveSmallIntegerField(unique=True)
     state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
     slug = models.SlugField()
 

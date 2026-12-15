@@ -37,7 +37,7 @@ The mapping model needs three fields:
 * ``shard``: a foreign key to the Shard model.
 * ``state``: a ``CharField`` with ``max_length=1`` and ``choices=STATES``, from ``djanquiltdb``.
 * The mapping field, whose name ``@shard_mapping_model(mapping_field=...)`` gives. It has the mapping value of the row,
-  such as the slug of the tenant.
+  such as the slug of the tenant, and it must be unique.
 
 Decorate it with ``@shard_mapping_model()`` and with ``@mirrored_model()``, give it ``MappingQuerySet`` as its manager,
 and name it in the ``MAPPING_MODEL`` setting (see :doc:`/reference/settings`)::
@@ -87,6 +87,11 @@ possible, because the mapping table is in the public schema and the rows of a sh
 the schemas of the shards. The mapping field can be a foreign key to a public or mirrored model, which every node has.
 ``use_shard_for()`` and ``get_shard_for()`` then take a model instance as well as the value that the field stores: the
 primary key of the instance, or the field that ``to_field`` names on the foreign key.
+
+The mapping field must be unique, because ``use_shard_for()`` and ``get_shard_for()`` read one row for a mapping value.
+Declare it with ``unique=True``, make it a ``OneToOneField`` instead of a ``ForeignKey``, or add a ``UniqueConstraint``
+without a condition on it or on an expression of it, such as ``Lower('tenant_slug')``. The system check
+``djanquiltdb.E011`` reports a mapping field that is not unique (see :doc:`/reference/checks`).
 
 .. _lookup_field:
 
