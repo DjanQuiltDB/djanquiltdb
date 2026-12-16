@@ -93,9 +93,12 @@ class SendingTestCase(PluginTestCase):
     def test_a_shard_task_with_only_a_node_name_points_at_shared_task_for_node(self):
         """
         Case: record_target, decorated with shared_task_for_shard, is sent with node_name='other' and no shard.
-        Expected: TaskShardError, whose message says to decorate a task that runs on a node with shared_task_for_node.
+        Expected: TaskShardError, whose message says to create a task that runs on a node with app.task_for_node or
+                  shared_task_for_node.
         """
-        with self.assertRaisesMessage(TaskShardError, 'Decorate a task that runs on a node with shared_task_for_node'):
+        with self.assertRaisesMessage(
+            TaskShardError, 'Create a task that runs on a node with app.task_for_node or shared_task_for_node.'
+        ):
             record_target.delay(node_name='other')
 
     def test_a_node_task_without_a_node_name_is_not_sent(self):
@@ -111,9 +114,12 @@ class SendingTestCase(PluginTestCase):
     def test_a_node_task_with_only_a_shard_id_points_at_shared_task_for_shard(self):
         """
         Case: record_node, decorated with shared_task_for_node, is sent with the shard_id of first and no node_name.
-        Expected: TaskNodeError, whose message says to decorate a task that runs in a shard with shared_task_for_shard.
+        Expected: TaskNodeError, whose message says to create a task that runs in a shard with app.task_for_shard or
+                  shared_task_for_shard.
         """
-        with self.assertRaisesMessage(TaskNodeError, 'Decorate a task that runs in a shard with shared_task_for_shard'):
+        with self.assertRaisesMessage(
+            TaskNodeError, 'Create a task that runs in a shard with app.task_for_shard or shared_task_for_shard.'
+        ):
             record_node.delay(shard_id=self.first.id)
 
     def test_the_target_travels_in_a_message_header(self):
