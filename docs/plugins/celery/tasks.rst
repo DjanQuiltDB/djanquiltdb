@@ -116,10 +116,10 @@ any argument of a function can be passed, so ``send_invoice_of_tenant(tenant_slu
 
 Sending the task without a shard, or with two shards, raises ``TaskShardError`` at the call, before anything is
 published. A task that is sent through ``for_shard()`` and has a shard in its arguments as well has two shards. When the
-keyword arguments have a ``node_name``, the message of the error points at the tasks that run on a node. The method
-takes the options of ``app.task()``, and the decorator those of ``celery.shared_task()``, such as ``name``, ``queue``
-and ``bind``. A function that is decorated with ``bind=True`` receives the task as its first argument, as with Celery's
-own decorators.
+keyword arguments have a ``node_name``, the message of the error points at ``task_for_node``. The method takes the
+options of ``app.task()``, and the decorator those of ``celery.shared_task()``, such as ``name``, ``queue`` and
+``bind``. A function that is decorated with ``bind=True`` receives the task as its first argument, as with Celery's own
+decorators.
 
 Calling the task as a function, as ``send_invoice(invoice_id=12, tenant_slug='acme')``, runs the function in the shard of
 its keyword arguments too, without sending a message.
@@ -174,10 +174,10 @@ argument:
 
 The function receives ``node_name`` only when it declares it by name, and then also when the task is sent through
 ``for_node()``. Sending the task without a node raises ``TaskNodeError``. When the keyword arguments identify a shard,
-the message of the error points at the tasks that run in a shard. ``shard_id`` and the keyword argument for a mapping
-value are ordinary keyword arguments for a task of ``task_for_node``. The method takes the options that
-``task_for_shard`` takes, but no ``lock``, because the public schema of a node has none. ``for_shard()`` on a task of
-``task_for_node``, and ``for_node()`` on a task that runs in a shard, raise ``TypeError``.
+the message of the error points at ``task_for_shard``. ``shard_id`` and the keyword argument for a mapping value are
+ordinary keyword arguments for a task of ``task_for_node``. The method takes the options that ``task_for_shard`` takes,
+but no ``lock``, because the public schema of a node has none. ``for_shard()`` on a task of ``task_for_node``, and
+``for_node()`` on a task that runs in a shard, raise ``TypeError``.
 
 ``TaskShardError`` and ``TaskNodeError`` both inherit from ``TaskQuiltError``, so ``except TaskQuiltError`` catches a
 task without a target of either kind. All three are imported from ``djanquiltdb.utils.celery``.
