@@ -74,6 +74,7 @@ Release |version|.
     :caption: Shard operations
 
     operations/align_shards_with_template
+    operations/maintenance
     operations/move_data_to_shard
     operations/move_shard_to_node
     operations/purge_shard_data

@@ -1,0 +1,690 @@
+import json
+import time
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest import mock
+
+from django.core.management import CommandError, call_command
+from django.db import connections
+from django.test import override_settings
+
+from djanquiltdb.maintenance import acquire_exclusive_lock_of_shard, release_exclusive_lock_of_shard
+from djanquiltdb.postgresql_backend.base import DatabaseWrapper
+from djanquiltdb.postgresql_backend.utils import LockCursorWrapperMixin
+from djanquiltdb.utils import (
+    State,
+    StateException,
+    acquire_exclusive_lock_of_mapping_value_on_every_node,
+    create_template_schema,
+    release_exclusive_lock_of_mapping_value_on_every_node,
+    use_shard_for,
+)
+from djanquiltdb_tests import ShardingTestCase, ShardingTransactionTestCase
+from example.models import OrganizationShard, Shard
+
+
+class MaintenanceCommandTestMixin:
+    """
+    Creates three shards, alpha and gamma on the node 'default' and beta on the node 'other', each with a mapping
+    object, and a fourth mapping object on alpha. Gamma and the second mapping object of alpha are in maintenance
+    already, as if someone put them there by hand. Each test gets a directory of its own for the record file.
+    """
+
+    def setUp(self):
+        super().setUp()
+
+        create_template_schema('default')
+        create_template_schema('other')
+
+        self.alpha = Shard.objects.create(
+            alias='alpha', node_name='default', schema_name='alpha_schema', state=State.ACTIVE
+        )
+        self.beta = Shard.objects.create(alias='beta', node_name='other', schema_name='beta_schema', state=State.ACTIVE)
+        self.gamma = Shard.objects.create(
+            alias='gamma', node_name='default', schema_name='gamma_schema', state=State.MAINTENANCE
+        )
+
+        self.mapping_1 = OrganizationShard.objects.create(shard=self.alpha, organization_id=1, state=State.ACTIVE)
+        self.mapping_2 = OrganizationShard.objects.create(shard=self.alpha, organization_id=2, state=State.MAINTENANCE)
+        self.mapping_3 = OrganizationShard.objects.create(shard=self.beta, organization_id=3, state=State.ACTIVE)
+        self.mapping_4 = OrganizationShard.objects.create(shard=self.gamma, organization_id=4, state=State.ACTIVE)
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.record_path = Path(directory.name) / 'maintenance.json'
+
+    def maintenance(self, *args):
+        """
+        Runs the maintenance command with ``args``, the record file and --noinput, and returns what it wrote.
+        """
+        stdout = StringIO()
+        call_command('maintenance', *args, '--record', str(self.record_path), '--noinput', stdout=stdout)
+        return stdout.getvalue()
+
+    def read_record(self):
+        return json.loads(self.record_path.read_text())
+
+    def count_exclusive_advisory_locks(self):
+        """
+        Returns the number of exclusive advisory locks that sessions hold in the test databases of both nodes.
+        """
+        count = 0
+
+        for node_name in ('default', 'other'):
+            with connections[node_name].cursor() as cursor:
+                cursor.execute(
+                    'SELECT count(*) FROM pg_locks WHERE locktype = %s AND mode = %s AND database = '
+                    '(SELECT oid FROM pg_database WHERE datname = current_database())',
+                    ['advisory', 'ExclusiveLock'],
+                )
+                count += cursor.fetchone()[0]
+
+        return count
+
+    def states(self):
+        """
+        Returns the state of each shard by alias and of each mapping object by mapping value.
+        """
+        return {
+            **dict(Shard.objects.values_list('alias', 'state')),
+            **dict(OrganizationShard.objects.values_list('organization_id', 'state')),
+        }
+
+
+class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
+    def test_on_all_puts_every_active_shard_and_mapping_object_into_maintenance(self):
+        """
+        Case: Run `maintenance on --all`.
+        Expected: Every shard and every mapping object is in maintenance. The record lists the shards and mapping
+                  objects that were active, and leaves out gamma and the second mapping object of alpha, which were in
+                  maintenance already.
+        """
+        self.maintenance('on', '--all')
+
+        self.assertEqual(
+            self.states(),
+            {
+                'alpha': State.MAINTENANCE,
+                'beta': State.MAINTENANCE,
+                'gamma': State.MAINTENANCE,
+                1: State.MAINTENANCE,
+                2: State.MAINTENANCE,
+                3: State.MAINTENANCE,
+                4: State.MAINTENANCE,
+            },
+        )
+        self.assertEqual(
+            self.read_record(),
+            {
+                'shards': [self.alpha.id, self.beta.id],
+                'mappings': [self.mapping_1.id, self.mapping_3.id, self.mapping_4.id],
+            },
+        )
+
+    def test_off_restores_what_on_recorded_and_removes_the_record(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off` with its record.
+        Expected: Everything that was active is active again. Gamma and the second mapping object of alpha, which were
+                  in maintenance before, stay in maintenance. The record file is gone.
+        """
+        self.maintenance('on', '--all')
+        self.maintenance('off')
+
+        self.assertEqual(
+            self.states(),
+            {
+                'alpha': State.ACTIVE,
+                'beta': State.ACTIVE,
+                'gamma': State.MAINTENANCE,
+                1: State.ACTIVE,
+                2: State.MAINTENANCE,
+                3: State.ACTIVE,
+                4: State.ACTIVE,
+            },
+        )
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_shard_puts_the_shard_and_its_mapping_objects_into_maintenance(self):
+        """
+        Case: Run `maintenance on --shard alpha`.
+        Expected: Alpha and its mapping objects are in maintenance, beta and its mapping object are still active, and
+                  the record lists alpha and its first mapping object.
+        """
+        self.maintenance('on', '--shard', 'alpha')
+
+        self.assertEqual(
+            self.states(),
+            {
+                'alpha': State.MAINTENANCE,
+                'beta': State.ACTIVE,
+                'gamma': State.MAINTENANCE,
+                1: State.MAINTENANCE,
+                2: State.MAINTENANCE,
+                3: State.ACTIVE,
+                4: State.ACTIVE,
+            },
+        )
+        self.assertEqual(self.read_record(), {'shards': [self.alpha.id], 'mappings': [self.mapping_1.id]})
+
+    def test_on_mapping_puts_only_the_mapping_object_into_maintenance(self):
+        """
+        Case: Run `maintenance on --mapping 3`.
+        Expected: The mapping object of the mapping value 3 is in maintenance and its shard beta is still active. The
+                  record lists only that mapping object.
+        """
+        self.maintenance('on', '--mapping', '3')
+
+        self.assertEqual(self.states()['beta'], State.ACTIVE)
+        self.assertEqual(self.states()[3], State.MAINTENANCE)
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_3.id]})
+
+    def test_on_that_changes_nothing_leaves_no_record(self):
+        """
+        Case: Run `maintenance on --shard gamma`, whose shard is in maintenance already, after putting its mapping
+              object into maintenance too.
+        Expected: Nothing changes, and no record file is left behind, since there is nothing to turn off.
+        """
+        OrganizationShard.objects.filter(pk=self.mapping_4.pk).update(state=State.MAINTENANCE)
+
+        output = self.maintenance('on', '--shard', 'gamma')
+
+        self.assertFalse(self.record_path.exists())
+        self.assertIn('Nothing was put into maintenance', output)
+
+    def test_on_refuses_a_record_that_exists(self):
+        """
+        Case: Run `maintenance on --all` while the record file exists.
+        Expected: CommandError, nothing is put into maintenance and the record file is unchanged.
+        """
+        self.record_path.write_text('{"shards": [1], "mappings": []}')
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, 'exists already'):
+            self.maintenance('on', '--all')
+
+        self.assertEqual(self.states(), states)
+        self.assertEqual(self.record_path.read_text(), '{"shards": [1], "mappings": []}')
+
+    def test_on_refuses_an_unknown_shard_alias(self):
+        """
+        Case: Run `maintenance on --shard alpha delta`, where no shard has the alias delta.
+        Expected: CommandError that names delta, nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, "'delta'"):
+            self.maintenance('on', '--shard', 'alpha', 'delta')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_refuses_an_unknown_mapping_value(self):
+        """
+        Case: Run `maintenance on --mapping 1 99`, where no mapping object has the mapping value 99.
+        Expected: CommandError that names 99, nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, "'99'"):
+            self.maintenance('on', '--mapping', '1', '99')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_needs_a_selection(self):
+        """
+        Case: Run `maintenance on` without --shard, --mapping or --all.
+        Expected: CommandError, and no record file is written.
+        """
+        with self.assertRaisesMessage(CommandError, '--all'):
+            self.maintenance('on')
+
+        self.assertFalse(self.record_path.exists())
+
+    @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard', 'PRIMARY_DB_ALIAS': 'default'})
+    def test_mapping_needs_a_mapping_model(self):
+        """
+        Case: Run `maintenance on --mapping 1` in a project without a mapping model.
+        Expected: CommandError, and no record file is written.
+        """
+        with self.assertRaisesMessage(CommandError, 'MAPPING_MODEL'):
+            self.maintenance('on', '--mapping', '1')
+
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_asks_for_confirmation(self):
+        """
+        Case: Run `maintenance on --all` without --noinput, and answer anything but yes.
+        Expected: Nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with mock.patch('builtins.input', return_value='no'):
+            call_command('maintenance', 'on', '--all', '--record', str(self.record_path), stdout=StringIO())
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_off_asks_for_confirmation(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off` without --noinput, and answer anything but yes.
+        Expected: Everything stays in maintenance and the record is unchanged.
+        """
+        self.maintenance('on', '--all')
+        states = self.states()
+        record = self.read_record()
+
+        with mock.patch('builtins.input', return_value='no'):
+            call_command('maintenance', 'off', '--record', str(self.record_path), stdout=StringIO())
+
+        self.assertEqual(self.states(), states)
+        self.assertEqual(self.read_record(), record)
+
+    def test_on_names_each_lock_before_it_takes_it(self):
+        """
+        Case: Run `maintenance on --shard alpha`.
+        Expected: The output names the shard and each mapping value before the command takes its lock, so that an
+                  operator sees what the command waits for.
+        """
+        output = self.maintenance('on', '--shard', 'alpha')
+
+        self.assertIn("Taking the lock of shard 'alpha'", output)
+        self.assertIn("Taking the lock of mapping value '1'", output)
+        self.assertIn("Taking the lock of mapping value '2'", output)
+
+    def test_quiet_writes_nothing(self):
+        """
+        Case: Run `maintenance on --all --quiet`.
+        Expected: The command writes nothing, and puts everything into maintenance.
+        """
+        output = self.maintenance('on', '--all', '--quiet')
+
+        self.assertEqual(output, '')
+        self.assertEqual(set(self.states().values()), {State.MAINTENANCE})
+
+    def test_off_shard_restores_that_shard_and_rewrites_the_record(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off --shard alpha`.
+        Expected: Alpha and its recorded mapping object are active again, beta and the other mapping objects stay in
+                  maintenance, and the record still lists beta and the mapping objects of beta and gamma.
+        """
+        self.maintenance('on', '--all')
+        self.maintenance('off', '--shard', 'alpha')
+
+        self.assertEqual(
+            self.states(),
+            {
+                'alpha': State.ACTIVE,
+                'beta': State.MAINTENANCE,
+                'gamma': State.MAINTENANCE,
+                1: State.ACTIVE,
+                2: State.MAINTENANCE,
+                3: State.MAINTENANCE,
+                4: State.MAINTENANCE,
+            },
+        )
+        self.assertEqual(
+            self.read_record(), {'shards': [self.beta.id], 'mappings': [self.mapping_3.id, self.mapping_4.id]}
+        )
+
+    def test_off_mapping_restores_only_that_mapping_object(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off --mapping 3`.
+        Expected: The mapping object of 3 is active again, its shard beta stays in maintenance, and the record lists
+                  everything else that on recorded.
+        """
+        self.maintenance('on', '--all')
+        self.maintenance('off', '--mapping', '3')
+
+        self.assertEqual(self.states()[3], State.ACTIVE)
+        self.assertEqual(self.states()['beta'], State.MAINTENANCE)
+        self.assertEqual(
+            self.read_record(),
+            {'shards': [self.alpha.id, self.beta.id], 'mappings': [self.mapping_1.id, self.mapping_4.id]},
+        )
+
+    def test_off_reports_a_recorded_row_that_is_no_longer_in_maintenance(self):
+        """
+        Case: Run `maintenance on --shard alpha`, make alpha active by hand, then run `maintenance off`.
+        Expected: The output reports that alpha is no longer in maintenance, the mapping object of 1 is active again,
+                  and the record file is gone.
+        """
+        self.maintenance('on', '--shard', 'alpha')
+        Shard.objects.filter(pk=self.alpha.pk).update(state=State.ACTIVE)
+
+        output = self.maintenance('off')
+
+        self.assertIn("Shard 'alpha' is no longer in maintenance", output)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+        self.assertFalse(self.record_path.exists())
+
+    def test_off_reports_a_recorded_row_that_no_longer_exists(self):
+        """
+        Case: Run `maintenance on --shard alpha`, delete the mapping object of 1, then run `maintenance off`.
+        Expected: The output reports the id of the deleted mapping object, alpha is active again, and the record file is
+                  gone.
+        """
+        self.maintenance('on', '--shard', 'alpha')
+        OrganizationShard.objects.filter(pk=self.mapping_1.pk).delete()
+
+        output = self.maintenance('off')
+
+        self.assertIn(f'mappings id {self.mapping_1.id}, which no longer exists', output)
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_records_a_row_before_it_puts_the_row_into_maintenance(self):
+        """
+        Case: Run `maintenance on --shard alpha` while saving the state of alpha fails, as when the process is killed at
+              that moment, then run `maintenance off`.
+        Expected: The record lists alpha, which is still active. `maintenance off` reports that alpha is no longer in
+                  maintenance and removes the record.
+        """
+        with mock.patch('djanquiltdb.management.commands.maintenance.save_state', side_effect=RuntimeError('killed')):
+            with self.assertRaisesMessage(RuntimeError, 'killed'):
+                self.maintenance('on', '--shard', 'alpha')
+
+        self.assertEqual(self.read_record(), {'shards': [self.alpha.id], 'mappings': []})
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+
+        output = self.maintenance('off')
+
+        self.assertIn("Shard 'alpha' is no longer in maintenance", output)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_removes_the_temporary_file_when_the_record_cannot_be_rewritten(self):
+        """
+        Case: Run `maintenance on --shard alpha` while replacing the record file with the rewritten record fails, as
+              when the disk is full.
+        Expected: The error is raised, the temporary file is removed, the record is unchanged and alpha is still active,
+                  because the record is rewritten before the state is saved. No exclusive advisory lock is held
+                  afterwards.
+        """
+        with mock.patch('djanquiltdb.management.commands.maintenance.os.replace', side_effect=OSError('disk full')):
+            with self.assertRaisesMessage(OSError, 'disk full'):
+                self.maintenance('on', '--shard', 'alpha')
+
+        self.assertEqual([path.name for path in self.record_path.parent.iterdir()], [self.record_path.name])
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': []})
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def shard_lock_that_moves_beta_to_default(self, lock_node_names):
+        """
+        Returns a replacement of ``acquire_exclusive_lock_of_shard()`` that adds the node of each shard that it locks to
+        ``lock_node_names``, takes the lock, and then moves beta to the node 'default', as a move that ends while the
+        command waits for the lock does.
+        """
+
+        def take_lock_while_beta_moves(shard):
+            lock_node_names.append(shard.node_name)
+            acquire_exclusive_lock_of_shard(shard)
+            Shard.objects.filter(pk=self.beta.pk).update(node_name='default')
+
+        return take_lock_while_beta_moves
+
+    def test_on_takes_the_lock_of_a_shard_on_the_node_that_it_moved_to(self):
+        """
+        Case: Run `maintenance on --shard beta`, while a move puts beta on the node 'default' as the command takes the
+              lock of beta on the node 'other'.
+        Expected: The command takes the lock of beta on 'other', takes it again on 'default' once it sees the move, and
+                  puts beta into maintenance. No exclusive advisory lock is held afterwards.
+        """
+        lock_node_names = []
+
+        with mock.patch(
+            'djanquiltdb.management.commands.maintenance.acquire_exclusive_lock_of_shard',
+            side_effect=self.shard_lock_that_moves_beta_to_default(lock_node_names),
+        ):
+            self.maintenance('on', '--shard', 'beta')
+
+        self.assertEqual(lock_node_names, ['other', 'default'])
+        self.assertEqual(self.states()['beta'], State.MAINTENANCE)
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def test_off_takes_the_lock_of_a_shard_on_the_node_that_it_moved_to(self):
+        """
+        Case: Run `maintenance on --shard beta`, then `maintenance off`, while a move puts beta on the node 'default' as
+              the command takes the lock of beta on the node 'other'.
+        Expected: The command takes the lock of beta on 'other', takes it again on 'default' once it sees the move, and
+                  makes beta active again. No exclusive advisory lock is held afterwards.
+        """
+        self.maintenance('on', '--shard', 'beta')
+        lock_node_names = []
+
+        with mock.patch(
+            'djanquiltdb.management.commands.maintenance.acquire_exclusive_lock_of_shard',
+            side_effect=self.shard_lock_that_moves_beta_to_default(lock_node_names),
+        ):
+            self.maintenance('off')
+
+        self.assertEqual(lock_node_names, ['other', 'default'])
+        self.assertEqual(self.states()['beta'], State.ACTIVE)
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def write_record_by_hand_for_alpha_and_mapping_1(self):
+        """
+        Puts alpha and the mapping object of 1 into maintenance, and writes a record as another tool can write it: it
+        lists alpha twice, once with its id as text, and the mapping object of 1 with its id as text.
+        """
+        Shard.objects.filter(pk=self.alpha.pk).update(state=State.MAINTENANCE)
+        OrganizationShard.objects.filter(pk=self.mapping_1.pk).update(state=State.MAINTENANCE)
+        self.record_path.write_text(
+            json.dumps({'shards': [str(self.alpha.id), self.alpha.id], 'mappings': [str(self.mapping_1.id)]})
+        )
+
+    def test_off_reads_each_id_of_record_as_primary_key(self):
+        """
+        Case: Write a record that lists alpha twice, once with its id as text, and the mapping object of 1 with its id
+              as text, as another tool can write it. Run `maintenance off`.
+        Expected: Alpha and the mapping object of 1 are active again, no id is reported as missing, and the record file
+                  is gone.
+        """
+        self.write_record_by_hand_for_alpha_and_mapping_1()
+
+        output = self.maintenance('off')
+
+        self.assertNotIn('no longer exists', output)
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+        self.assertFalse(self.record_path.exists())
+
+    def test_off_shard_reads_each_id_of_record_as_primary_key(self):
+        """
+        Case: Write a record that lists alpha twice, once with its id as text, and the mapping object of 1 with its id
+              as text, as another tool can write it. Run `maintenance off --shard alpha`.
+        Expected: Alpha and the mapping object of 1 are active again, and the record file is gone.
+        """
+        self.write_record_by_hand_for_alpha_and_mapping_1()
+
+        self.maintenance('off', '--shard', 'alpha')
+
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+        self.assertFalse(self.record_path.exists())
+
+    def test_off_refuses_a_record_with_an_id_that_is_not_a_primary_key(self):
+        """
+        Case: Write a record that lists 'alpha', which is not an integer, as a shard id, and run `maintenance off`. Do
+              the same with null as the shard id.
+        Expected: CommandError that names the id each time, and no state changes.
+        """
+        states = self.states()
+
+        for key, name in (('alpha', "'alpha'"), (None, 'id None')):
+            with self.subTest(key=key):
+                self.record_path.write_text(json.dumps({'shards': [key], 'mappings': []}))
+
+                with self.assertRaisesMessage(CommandError, name):
+                    self.maintenance('off')
+
+                self.assertEqual(self.states(), states)
+
+    def note_lock_calls(self):
+        """
+        Returns a list to which the command adds ``('take', target)`` or ``('release', target)`` each time that it takes
+        or releases the exclusive lock of a shard or of a mapping value, until the test ends. The target is the alias
+        of the shard or the mapping value. The locks are still taken and released.
+        """
+        lock_calls = []
+        functions = (
+            ('take', acquire_exclusive_lock_of_shard),
+            ('release', release_exclusive_lock_of_shard),
+            ('take', acquire_exclusive_lock_of_mapping_value_on_every_node),
+            ('release', release_exclusive_lock_of_mapping_value_on_every_node),
+        )
+
+        for action, function in functions:
+
+            def note_and_call(target, *args, action=action, function=function, **kwargs):
+                lock_calls.append((action, target.alias if isinstance(target, Shard) else target))
+                return function(target, *args, **kwargs)
+
+            patcher = mock.patch(
+                f'djanquiltdb.management.commands.maintenance.{function.__name__}', side_effect=note_and_call
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        return lock_calls
+
+    def test_on_and_off_hold_one_lock_at_a_time(self):
+        """
+        Case: Run `maintenance on --shard alpha`, then `maintenance off`.
+        Expected: Each command releases the lock of alpha before it takes the lock of the first mapping value, and the
+                  lock of each mapping value before it takes the next one, so that it never holds two locks at once.
+        """
+        lock_calls = self.note_lock_calls()
+
+        self.maintenance('on', '--shard', 'alpha')
+
+        self.assertEqual(
+            lock_calls,
+            [('take', 'alpha'), ('release', 'alpha'), ('take', 1), ('release', 1), ('take', 2), ('release', 2)],
+        )
+
+        lock_calls.clear()
+        self.maintenance('off')
+
+        self.assertEqual(lock_calls, [('take', 'alpha'), ('release', 'alpha'), ('take', 1), ('release', 1)])
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def test_off_refuses_a_missing_record(self):
+        """
+        Case: Run `maintenance off` with a record file that does not exist.
+        Expected: CommandError that names the file.
+        """
+        with self.assertRaisesMessage(CommandError, str(self.record_path)):
+            self.maintenance('off')
+
+    def test_off_refuses_a_record_that_is_not_valid_json(self):
+        """
+        Case: Write a record file that is not valid JSON, and run `maintenance off`.
+        Expected: CommandError that says the record is not valid JSON, and no state changes.
+        """
+        states = self.states()
+        self.record_path.write_text('{')
+
+        with self.assertRaisesMessage(CommandError, 'is not valid JSON'):
+            self.maintenance('off')
+
+        self.assertEqual(self.states(), states)
+
+    def test_off_refuses_a_record_without_both_lists(self):
+        """
+        Case: Write a record that is a list, a record without a list of mappings, and a record whose mappings are not a
+              list, and run `maintenance off` with each.
+        Expected: CommandError that names both lists each time, and no state changes.
+        """
+        states = self.states()
+
+        for record in ([], {'shards': []}, {'shards': [], 'mappings': 'none'}):
+            with self.subTest(record=record):
+                self.record_path.write_text(json.dumps(record))
+
+                with self.assertRaisesMessage(CommandError, "needs a list of 'shards' and a list of 'mappings'"):
+                    self.maintenance('off')
+
+                self.assertEqual(self.states(), states)
+
+    def test_off_refuses_all(self):
+        """
+        Case: Run `maintenance off --all`.
+        Expected: CommandError, because off restores what its record lists.
+        """
+        self.maintenance('on', '--all')
+
+        with self.assertRaisesMessage(CommandError, '--all'):
+            self.maintenance('off', '--all')
+
+        self.assertEqual(self.states()['alpha'], State.MAINTENANCE)
+
+    def test_use_shard_for_raises_after_on_and_enters_after_off(self):
+        """
+        Case: Run `maintenance on --mapping 1`, enter use_shard_for(1), run `maintenance off`, and enter it again.
+        Expected: The first entry raises StateException, the second enters alpha.
+        """
+        self.maintenance('on', '--mapping', '1')
+
+        with self.assertRaises(StateException):
+            with use_shard_for(1):
+                pass
+
+        self.maintenance('off')
+
+        with use_shard_for(1) as context:
+            self.assertEqual(context.options.schema_name, 'alpha_schema')
+
+
+class MaintenanceCommandLockTestCase(MaintenanceCommandTestMixin, ShardingTransactionTestCase):
+    def setUp(self):
+        super().setUp()
+
+        # The flush that ends a TransactionTestCase refuses a shard in maintenance.
+        self.addCleanup(Shard.objects.update, state=State.ACTIVE)
+
+    def test_on_waits_for_a_session_that_holds_the_shared_lock_of_the_shard(self):
+        """
+        Case: A second database session holds the shared lock of alpha, as a request inside use_shard does. Run
+              `maintenance on --shard alpha` in a thread, and release the lock once the command waits for it.
+        Expected: Alpha is still active while the command waits, and in maintenance once the command finishes.
+        """
+        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.alpha.id))
+        request_session = DatabaseWrapper(connections['default'].settings_dict, 'default')
+        self.addCleanup(request_session.close)
+
+        def run_the_command():
+            try:
+                self.maintenance('on', '--shard', 'alpha')
+            finally:
+                connections.close_all()
+
+        with request_session.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_lock_shared(%s)', [shard_key])
+
+            command_thread = Thread(target=run_the_command)
+            command_thread.start()
+
+            # Wait until the command waits for the lock that the request session holds.
+            for _ in range(100):
+                cursor.execute(
+                    'SELECT count(*) FROM pg_locks WHERE locktype = %s AND NOT granted AND database = '
+                    '(SELECT oid FROM pg_database WHERE datname = current_database())',
+                    ['advisory'],
+                )
+                if cursor.fetchone()[0]:
+                    break
+                time.sleep(0.05)
+
+            cursor.execute('SELECT state FROM example_shard WHERE id = %s', [self.alpha.id])
+            state_while_waiting = cursor.fetchone()[0]
+
+            cursor.execute('SELECT pg_advisory_unlock_shared(%s)', [shard_key])
+
+        command_thread.join(10)
+
+        self.assertFalse(command_thread.is_alive())
+        self.assertEqual(state_while_waiting, State.ACTIVE)
+        self.assertEqual(self.states()['alpha'], State.MAINTENANCE)

@@ -62,7 +62,9 @@ the request middleware turns that into a 503 response (see :ref:`exception_middl
 in maintenance while it moves the shard. ``move_data_to_shard`` does the same to its source shard, or, with a mapping
 model, only to the tenants that it moves (see :doc:`/operations/move_data_to_shard`). A management command that takes
 ``--ignore-maintenance``, such as ``flush``, enters a shard in maintenance anyway when you pass the flag, so wait for
-a running move to finish first (see :ref:`the warning on --ignore-maintenance <ignore_maintenance_warning>`).
+a running move to finish first (see :ref:`the warning on --ignore-maintenance <ignore_maintenance_warning>`). For a
+maintenance window of your own, the ``maintenance`` command puts shards and tenants in maintenance and back (see
+:doc:`/operations/maintenance`).
 
 
 Entering a shard

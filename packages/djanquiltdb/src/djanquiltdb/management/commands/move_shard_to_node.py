@@ -9,6 +9,13 @@ from django.db import connections, models
 from django.db.models.fields import AutoFieldMixin
 
 from djanquiltdb import ShardingMode, State
+from djanquiltdb.maintenance import (
+    acquire_exclusive_lock_of_shard,
+    mapping_value_of,
+    release_each,
+    release_exclusive_lock_of_shard,
+    save_state,
+)
 from djanquiltdb.options import ShardOptions
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
@@ -22,7 +29,6 @@ from djanquiltdb.utils import (
     get_primary_db_alias,
     get_shard_class,
     release_exclusive_lock_of_mapping_value_on_every_node,
-    shard_lock_key,
     transaction_for_nodes,
 )
 
@@ -163,7 +169,6 @@ class Command(BaseCommand):
         first, and does not wait for the lock of the shard. So the command and the use_shard contexts do not wait for
         each other.
         """
-        source_connection = connections[self.source_shard.node_name]
         mapping_model = get_mapping_class()
 
         if not self.quiet:
@@ -173,23 +178,18 @@ class Command(BaseCommand):
             )
 
         # Take the exclusive advisory lock of the source shard, whose shared lock use_shard takes.
-        source_connection.acquire_advisory_lock(key=shard_lock_key(self.source_shard.id), shared=False)
+        acquire_exclusive_lock_of_shard(self.source_shard)
 
         self.old_shard_state = self.source_shard.state
-        self.source_shard.state = State.MAINTENANCE
-        self.source_shard.save(update_fields=['state'])
+        save_state(self.source_shard, State.MAINTENANCE)
 
         if mapping_model:
             for mapping_object in mapping_model.objects.for_shard(self.source_shard).iterator():
-                # Take the exclusive advisory lock of the mapping value, whose shared lock use_shard_for() takes. For a
-                # foreign key, serializable_value() returns the value that the field stores without reading the related
-                # row.
-                mapping_value = mapping_object.serializable_value(mapping_model.mapping_field)
-                acquire_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
+                # Take the exclusive advisory lock of the mapping value, whose shared lock use_shard_for() takes.
+                acquire_exclusive_lock_of_mapping_value_on_every_node(mapping_value_of(mapping_object))
 
                 self.old_source_states[mapping_object.id] = mapping_object.state
-                mapping_object.state = State.MAINTENANCE
-                mapping_object.save(update_fields=['state'])
+                save_state(mapping_object, State.MAINTENANCE)
 
         if not self.quiet:
             bar.finish()
@@ -707,8 +707,8 @@ class Command(BaseCommand):
         When the move succeeded, use_shard_for() tries to take the lock of the shard on the target node, where this
         command holds no lock.
         """
-        source_connection = connections[self.source_shard.node_name]
-        shard_key = shard_lock_key(self.source_shard.id)
+        # The lock of the shard was taken on the source node, which the shard leaves when the move succeeds.
+        source_node_name = self.source_shard.node_name
         mapping_model = get_mapping_class()
 
         # Restore the state of the source shard, and set the node of the shard to the target node when the move
@@ -716,10 +716,9 @@ class Command(BaseCommand):
         # maintenance. When pre_execution fails before that point, the shard is not in maintenance and has no state to
         # restore.
         if hasattr(self, 'old_shard_state'):
-            self.source_shard.state = self.old_shard_state
             if succeeded:
                 self.source_shard.node_name = self.target_node
-            self.source_shard.save(update_fields=['state', 'node_name'])
+            save_state(self.source_shard, self.old_shard_state, 'node_name')
 
         mapping_values = []
 
@@ -728,9 +727,8 @@ class Command(BaseCommand):
             # maintenance.
             for root_object_id, state in self.old_source_states.items():
                 mapping_object = mapping_model.objects.get(id=root_object_id)
-                mapping_object.state = state
-                mapping_object.save(update_fields=['state'])
-                mapping_values.append(mapping_object.serializable_value(mapping_model.mapping_field))
+                save_state(mapping_object, state)
+                mapping_values.append(mapping_value_of(mapping_object))
 
         # Release the locks only after the shard and the mapping objects are saved: a use_shard_for that waits for the
         # lock of a mapping value, and a use_shard that waits for the lock of the shard, read the shard once they hold
@@ -739,24 +737,16 @@ class Command(BaseCommand):
             functools.partial(release_exclusive_lock_of_mapping_value_on_every_node, mapping_value)
             for mapping_value in mapping_values
         ]
-        shard_lock_release = functools.partial(source_connection.release_advisory_lock, key=shard_key, shared=False)
+        shard_lock_release = functools.partial(
+            release_exclusive_lock_of_shard, self.source_shard, node_name=source_node_name
+        )
 
         if succeeded:
             lock_releases.append(shard_lock_release)
         else:
             lock_releases.insert(0, shard_lock_release)
 
-        first_error = None
-
-        for release_locks in lock_releases:
-            try:
-                release_locks()
-            except Exception as error:
-                if first_error is None:
-                    first_error = error
-
-        if first_error is not None:
-            raise first_error
+        release_each(lock_releases)
 
     @staticmethod
     def copy_data_stream(cursor, sql, file_obj):
