@@ -5,7 +5,8 @@ Management commands
 DjanQuiltDB replaces some of Django's management commands under their own names, so that they run on every node and in
 every schema of the project instead of on one connection. This page lists them. The commands that DjanQuiltDB adds for
 shard operations have pages of their own: :doc:`/operations/align_shards_with_template`,
-:doc:`/operations/move_data_to_shard`, :doc:`/operations/move_shard_to_node` and :doc:`/operations/purge_shard_data`.
+:doc:`/operations/maintenance`, :doc:`/operations/move_data_to_shard`, :doc:`/operations/move_shard_to_node` and
+:doc:`/operations/purge_shard_data`.
 
 
 flush

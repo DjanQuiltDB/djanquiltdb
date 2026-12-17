@@ -1,3 +1,8 @@
+v 4.7.3 (2026-12-17)
+--------------------
+Added:
+ * The ``maintenance`` command for putting shards and/or mapping models into or out of maintenance.
+
 v 4.7.2 (2026-12-14)
 --------------------
 Altered:

@@ -10,11 +10,17 @@ from django.apps import apps
 from django.contrib.admin.utils import NestedObjects
 from django.core.exceptions import ValidationError
 from django.core.management import BaseCommand, CommandError
-from django.db import IntegrityError, connections
+from django.db import IntegrityError
 from django.db.models.signals import post_delete, pre_delete
 
 from djanquiltdb import ShardingMode, State
 from djanquiltdb.collector import SimpleCollector, key_collected_rows_by_concrete_model
+from djanquiltdb.maintenance import (
+    acquire_exclusive_lock_of_shard,
+    release_each,
+    release_exclusive_lock_of_shard,
+    save_state,
+)
 from djanquiltdb.plugins import entered_plugin_hook_contexts, run_plugin_hooks
 from djanquiltdb.utils import (
     acquire_exclusive_lock_of_mapping_value_on_every_node,
@@ -26,7 +32,6 @@ from djanquiltdb.utils import (
     get_shard_class,
     pgtrigger_triggers_ignored,
     release_exclusive_lock_of_mapping_value_on_every_node,
-    shard_lock_key,
     transaction_for_nodes,
     use_shard,
 )
@@ -507,7 +512,6 @@ class Command(BaseCommand):
         An exclusive lock waits until every use_shard that holds the shared lock of the same key is left, and makes each
         use_shard that is entered later wait until the command releases the lock.
         """
-        source_connection = connections[self.source_shard.node_name]
         mapping_model = get_mapping_class()
 
         if not self.quiet:
@@ -525,15 +529,13 @@ class Command(BaseCommand):
                 acquire_exclusive_lock_of_mapping_value_on_every_node(root_object_id)
 
                 self.old_source_state[root_object_id] = mapping_object.state
-                mapping_object.state = State.MAINTENANCE
-                mapping_object.save(update_fields=['state'])
+                save_state(mapping_object, State.MAINTENANCE)
         else:
             # Take the exclusive advisory lock of the source shard, whose shared lock use_shard takes.
-            source_connection.acquire_advisory_lock(key=shard_lock_key(self.source_shard.id), shared=False)
+            acquire_exclusive_lock_of_shard(self.source_shard)
 
             self.old_shard_state = self.source_shard.state
-            self.source_shard.state = State.MAINTENANCE
-            self.source_shard.save(update_fields=['state'])
+            save_state(self.source_shard, State.MAINTENANCE)
 
         if not self.quiet:
             bar.finish()
@@ -547,7 +549,6 @@ class Command(BaseCommand):
         that a node that cannot be reached leaves no mapping object in maintenance. Without a mapping model, restores
         the state of the source shard and releases the lock of the source shard.
         """
-        source_connection = connections[self.source_shard.node_name]
         mapping_model = get_mapping_class()
 
         if mapping_model:
@@ -555,31 +556,22 @@ class Command(BaseCommand):
             # read from the shards.
             for root_object_id, state in self.old_source_state.items():
                 mapping_object = mapping_model.objects.for_target(root_object_id)
-                mapping_object.state = state
 
                 if succeeded:
                     mapping_object.shard = self.target_shard
 
-                mapping_object.save(update_fields=['state', 'shard'])
+                save_state(mapping_object, state, 'shard')
 
-            first_error = None
-
-            for root_object_id in self.old_source_state:
-                try:
-                    release_exclusive_lock_of_mapping_value_on_every_node(root_object_id)
-                except Exception as error:
-                    if first_error is None:
-                        first_error = error
-
-            if first_error is not None:
-                raise first_error
+            release_each(
+                functools.partial(release_exclusive_lock_of_mapping_value_on_every_node, root_object_id)
+                for root_object_id in self.old_source_state
+            )
         else:
             # pre_execution records the old state of the source shard just before it puts the shard in maintenance. When
             # pre_execution fails before that point, the shard is not in maintenance and has no state to restore.
             if hasattr(self, 'old_shard_state'):
-                self.source_shard.state = self.old_shard_state
-                self.source_shard.save(update_fields=['state'])
-            source_connection.release_advisory_lock(key=shard_lock_key(self.source_shard.id), shared=False)
+                save_state(self.source_shard, self.old_shard_state)
+            release_exclusive_lock_of_shard(self.source_shard)
 
     @staticmethod
     def copy_data_stream(cursor, sql, file_obj):
