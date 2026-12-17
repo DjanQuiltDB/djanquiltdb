@@ -6,11 +6,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import mock
 
+from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import connections
 from django.test import override_settings
 
 from djanquiltdb.maintenance import acquire_exclusive_lock_of_shard, release_exclusive_lock_of_shard
+from djanquiltdb.models import MappingQuerySet
 from djanquiltdb.postgresql_backend.base import DatabaseWrapper
 from djanquiltdb.postgresql_backend.utils import LockCursorWrapperMixin
 from djanquiltdb.utils import (
@@ -231,6 +233,36 @@ class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
             self.maintenance('on', '--mapping', '1', '99')
 
         self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_refuses_a_mapping_value_that_the_mapping_field_cannot_read(self):
+        """
+        Case: Run `maintenance on --mapping 1 acme`, where the mapping field is an integer field, which cannot read
+              acme.
+        Expected: CommandError that names acme, nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, "No mapping object has the mapping value 'acme'."):
+            self.maintenance('on', '--mapping', '1', 'acme')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_refuses_a_mapping_value_that_the_mapping_field_rejects_as_invalid(self):
+        """
+        Case: Run `maintenance on --mapping acme`, while the lookup of the mapping object raises ValidationError, as a
+              UUIDField does for a value that is not a UUID.
+        Expected: CommandError that names acme, and no record file is written.
+        """
+        with (
+            mock.patch.object(
+                MappingQuerySet, 'for_target', side_effect=ValidationError('“acme” is not a valid UUID.')
+            ),
+            self.assertRaisesMessage(CommandError, "No mapping object has the mapping value 'acme'."),
+        ):
+            self.maintenance('on', '--mapping', 'acme')
+
         self.assertFalse(self.record_path.exists())
 
     def test_on_needs_a_selection(self):

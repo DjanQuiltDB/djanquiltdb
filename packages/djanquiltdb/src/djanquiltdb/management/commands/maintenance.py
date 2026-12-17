@@ -340,7 +340,8 @@ class Command(BaseCommand):
     def get_mapping_objects(self, mapping_values):
         """
         Returns the mapping objects of ``mapping_values``, read on the primary node, where the command saves them.
-        Raises CommandError for a mapping value that no mapping object has.
+        Raises CommandError for a mapping value that no mapping object has, also when the mapping field cannot read it,
+        such as a slug for a UUIDField.
         """
         mapping_model = get_mapping_class()
         mapping_objects = []
@@ -349,7 +350,7 @@ class Command(BaseCommand):
         for mapping_value in mapping_values:
             try:
                 mapping_objects.append(mapping_model.objects.using(get_primary_db_alias()).for_target(mapping_value))
-            except mapping_model.DoesNotExist:
+            except (mapping_model.DoesNotExist, ValidationError, ValueError):
                 unknown_values.append(mapping_value)
 
         if unknown_values:
