@@ -30,10 +30,19 @@ Command usage
   manage.py maintenance on --all --record /var/tmp/maintenance.json
   manage.py maintenance off --record /var/tmp/maintenance.json
 
+To put one tenant into maintenance with its shard, name it by its lookup value, such as its slug (see
+:ref:`lookup_field`), and add ``--whole-shard``:
+
+.. code-block:: console
+
+  manage.py maintenance on -l acme -w --record /var/tmp/acme.json
+  manage.py maintenance off --record /var/tmp/acme.json
+
 Steps
 -----
-1. ``on`` refuses a record file that exists, and an alias or mapping value that no shard or mapping object has, before
-   it changes anything. It then creates the record file.
+1. ``on`` refuses a record file that exists, and an alias, mapping value or lookup value that no shard or mapping
+   object has, before it changes anything. With ``--mapping`` or ``--lookup``, it then decides whether to include the
+   whole shard of each mapping object, as ``--whole-shard`` describes. It then creates the record file.
 
 2. For each shard, it takes the exclusive advisory lock of the shard on the node of the shard, switches the shard as
    step 3 describes, and releases the lock. Then, for each mapping object on the shard, it takes the exclusive advisory
@@ -79,15 +88,32 @@ Whether to put the selection into maintenance, or to restore what the record lis
 ~~~~~~~~~~~~
 The record file. Required for both.
 
-``--shard``
-~~~~~~~~~~~
+``-s``, ``--shard``
+~~~~~~~~~~~~~~~~~~~
 One or more shard aliases. With ``on``, each shard and every mapping object on it go into maintenance. With ``off``,
 only these shards and their mapping objects that the record lists are restored.
 
-``--mapping``
-~~~~~~~~~~~~~
+``-m``, ``--mapping``
+~~~~~~~~~~~~~~~~~~~~~
 One or more mapping values. With ``on``, the mapping objects of these values go into maintenance, and their shards do
-not. With ``off``, only these mapping objects are restored, if the record lists them. Needs a mapping model.
+not, unless the whole shard is included (see ``--whole-shard``). With ``off``, only these mapping objects are restored,
+if the record lists them. Needs a mapping model.
+
+``-l``, ``--lookup``
+~~~~~~~~~~~~~~~~~~~~
+One or more values of the lookup field of the mapping model, such as slugs (see :ref:`lookup_field`). Otherwise the
+same as ``--mapping``. Without a lookup field, the lookup field is the mapping field, and ``--lookup`` is the same as
+``--mapping``.
+
+``-w``, ``--whole-shard``
+~~~~~~~~~~~~~~~~~~~~~~~~~
+With ``--mapping`` or ``--lookup``, include the whole shard of each mapping object, as ``--shard`` does for that shard.
+With ``on``, the shard of each mapping object goes into maintenance with every mapping object on it, also the ones that
+you did not name. The confirmation lists those by shard. With ``off``, the shard of each mapping object is restored
+with every mapping object on it that the record lists.
+
+Without ``--whole-shard``, the command asks whether to include the whole shard. With ``--no-input``, it does not ask,
+and includes only the mapping objects.
 
 ``--all``
 ~~~~~~~~~
@@ -100,13 +126,20 @@ Silence the output.
 
 ``--no-input``
 ~~~~~~~~~~~~~~
-Skip the confirmation prompt.
+Skip the confirmation prompt, and the question whether to include the whole shard.
+
+Output
+------
+The output names a shard by its alias, and a mapping object by its lookup value, followed by its mapping value in
+parentheses when the lookup field is another field than the mapping field, as in
+``Mapping object of 'acme' (17) is in maintenance.`` The line about the lock of a mapping object names the mapping
+value, because the lock is named after the mapping value.
 
 Operational notes
 -----------------
 A mapping object in maintenance stops ``use_shard_for()`` only. ``use_shard()`` with the shard, ``UseShardMiddleware``,
 and a task that is sent with the shard rather than with a mapping value still enter the shard. Put the shard into
-maintenance, with ``--shard`` or ``--all``, when nothing may write to it.
+maintenance, with ``--shard``, ``--all`` or ``--whole-shard``, when nothing may write to it.
 
 The command saves each state on the primary node, because the shard registry and the mapping table are mirrored. With
 replication lag, a process on another node can read the row as active for a moment after the command saved it, as

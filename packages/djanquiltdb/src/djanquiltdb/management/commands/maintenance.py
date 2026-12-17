@@ -48,6 +48,7 @@ class Command(BaseCommand):
         )
         selection = parser.add_mutually_exclusive_group()
         selection.add_argument(
+            '-s',
             '--shard',
             nargs='+',
             dest='shard_aliases',
@@ -55,17 +56,36 @@ class Command(BaseCommand):
             help='The shards, each with every mapping object on it.',
         )
         selection.add_argument(
+            '-m',
             '--mapping',
             nargs='+',
             dest='mapping_values',
             metavar='VALUE',
-            help='The mapping objects of these mapping values, without their shards.',
+            help='The mapping objects of these mapping values, without their shards unless --whole-shard is given.',
+        )
+        selection.add_argument(
+            '-l',
+            '--lookup',
+            nargs='+',
+            dest='lookup_values',
+            metavar='VALUE',
+            help='The mapping objects of these lookup values, without their shards unless --whole-shard is given.',
         )
         selection.add_argument(
             '--all',
             action='store_true',
             dest='all_shards',
             help='Every shard, each with every mapping object on it. Only for on.',
+        )
+        parser.add_argument(
+            '-w',
+            '--whole-shard',
+            action='store_true',
+            dest='whole_shard',
+            help=(
+                'With --mapping or --lookup, also the shard of each mapping object, with every mapping object on it. '
+                'Without it, the command asks, unless --noinput is given.'
+            ),
         )
         parser.add_argument(
             '--record',
@@ -87,42 +107,72 @@ class Command(BaseCommand):
         self.record_path = Path(options['record_path'])
         shard_aliases = options['shard_aliases']
         mapping_values = options['mapping_values']
+        lookup_values = options['lookup_values']
+        self.whole_shard = options['whole_shard']
 
-        if mapping_values and not get_mapping_class():
-            raise CommandError("--mapping needs a mapping model, and QUILT_DB has no 'MAPPING_MODEL'.")
+        if (mapping_values or lookup_values) and not get_mapping_class():
+            raise CommandError("--mapping and --lookup need a mapping model, and QUILT_DB has no 'MAPPING_MODEL'.")
+
+        if self.whole_shard and not (mapping_values or lookup_values):
+            raise CommandError('--whole-shard only applies to --mapping and --lookup.')
 
         if options['action'] == 'on':
-            if not (shard_aliases or mapping_values or options['all_shards']):
-                raise CommandError('Name the shards with --shard, the mapping objects with --mapping, or use --all.')
+            if not (shard_aliases or mapping_values or lookup_values or options['all_shards']):
+                raise CommandError(
+                    'Name the shards with --shard, the mapping objects with --mapping or --lookup, or use --all.'
+                )
 
-            self.turn_on(shard_aliases=shard_aliases, mapping_values=mapping_values)
+            self.turn_on(shard_aliases=shard_aliases, mapping_values=mapping_values, lookup_values=lookup_values)
         else:
             if options['all_shards']:
                 raise CommandError('--all only applies to on: off restores what the record lists.')
 
-            self.turn_off(shard_aliases=shard_aliases, mapping_values=mapping_values)
+            self.turn_off(shard_aliases=shard_aliases, mapping_values=mapping_values, lookup_values=lookup_values)
 
-    def turn_on(self, shard_aliases, mapping_values):
+    def turn_on(self, shard_aliases, mapping_values, lookup_values):
         """
-        Puts the shards of ``shard_aliases``, or every shard when neither argument is given, with their mapping
-        objects, and the mapping objects of ``mapping_values`` into maintenance, and records what it changes.
+        Puts the shards of ``shard_aliases``, or every shard when no argument is given, with their mapping objects, and
+        the mapping objects of ``mapping_values`` or ``lookup_values`` into maintenance, and records what it changes.
+        With the whole shard, as ``includes_whole_shards()`` decides, the shards of those mapping objects take their
+        place.
         """
         if self.record_path.exists():
             raise CommandError(
                 f'The record {self.record_path} exists already. Turn its maintenance off first, or name another file.'
             )
 
-        if mapping_values:
-            shards = []
-            mapping_objects = self.get_mapping_objects(mapping_values)
+        named_mapping_objects = []
+
+        if mapping_values or lookup_values:
+            named_mapping_objects = self.get_mapping_objects(mapping_values, lookup_values)
+
+            if self.includes_whole_shards(
+                'Also put the shard of each of these mapping objects into maintenance, with every mapping object on it?'
+            ):
+                shards = self.get_shards_of(named_mapping_objects)
+                mapping_objects = []
+            else:
+                shards = []
+                mapping_objects = named_mapping_objects
         else:
             shards = self.get_shards(shard_aliases)
             mapping_objects = []
 
-        if not self.confirm(
+        message = (
             f'This command puts {len(shards)} shard(s), with every mapping object on them, and {len(mapping_objects)} '
             'other mapping object(s) into maintenance, once the work inside them has finished.'
-        ):
+        )
+        mapping_objects_that_were_not_named = self.describe_mapping_objects_that_were_not_named(
+            shards, named_mapping_objects
+        )
+
+        if mapping_objects_that_were_not_named:
+            message += (
+                ' These mapping objects were not named, and go into maintenance with their shard: '
+                f'{mapping_objects_that_were_not_named}.'
+            )
+
+        if not self.confirm(message):
             return
 
         self.record = {'shards': [], 'mappings': []}
@@ -150,10 +200,12 @@ class Command(BaseCommand):
             self.record_path.unlink()
             self.print('Nothing was put into maintenance, so no record was kept.')
 
-    def turn_off(self, shard_aliases, mapping_values):
+    def turn_off(self, shard_aliases, mapping_values, lookup_values):
         """
         Restores the shards and mapping objects that the record lists, restricted to the shards of ``shard_aliases``
-        and their mapping objects, or to the mapping objects of ``mapping_values``, and removes them from the record.
+        and their mapping objects, or to the mapping objects of ``mapping_values`` or ``lookup_values``, and removes
+        them from the record. With the whole shard, as ``includes_whole_shards()`` decides, the shards of those mapping
+        objects take their place.
         """
         if not self.record_path.exists():
             raise CommandError(f'The record {self.record_path} does not exist.')
@@ -175,17 +227,31 @@ class Command(BaseCommand):
             else []
         )
 
+        selected_shard_ids = None
+
         if shard_aliases:
-            selected_ids = {shard.id for shard in self.get_shards(shard_aliases)}
-            recorded_shards = [shard for shard in recorded_shards if shard.id in selected_ids]
+            selected_shard_ids = {shard.id for shard in self.get_shards(shard_aliases)}
+        elif mapping_values or lookup_values:
+            named_mapping_objects = self.get_mapping_objects(mapping_values, lookup_values)
+
+            if self.includes_whole_shards(
+                'Also take the shard of each of these mapping objects out of maintenance, with every mapping object on '
+                'it that the record lists?'
+            ):
+                selected_shard_ids = {mapping_object.shard_id for mapping_object in named_mapping_objects}
+            else:
+                selected_keys = {mapping_object.pk for mapping_object in named_mapping_objects}
+                recorded_shards = []
+                recorded_mapping_objects = [
+                    mapping_object for mapping_object in recorded_mapping_objects if mapping_object.pk in selected_keys
+                ]
+
+        if selected_shard_ids is not None:
+            recorded_shards = [shard for shard in recorded_shards if shard.id in selected_shard_ids]
             recorded_mapping_objects = [
-                mapping_object for mapping_object in recorded_mapping_objects if mapping_object.shard_id in selected_ids
-            ]
-        elif mapping_values:
-            selected_keys = {mapping_object.pk for mapping_object in self.get_mapping_objects(mapping_values)}
-            recorded_shards = []
-            recorded_mapping_objects = [
-                mapping_object for mapping_object in recorded_mapping_objects if mapping_object.pk in selected_keys
+                mapping_object
+                for mapping_object in recorded_mapping_objects
+                if mapping_object.shard_id in selected_shard_ids
             ]
 
         if not self.confirm(
@@ -194,7 +260,7 @@ class Command(BaseCommand):
         ):
             return
 
-        if not (shard_aliases or mapping_values):
+        if not (shard_aliases or mapping_values or lookup_values):
             self.forget_rows_that_no_longer_exist(recorded_shards, recorded_mapping_objects)
 
         for shard in recorded_shards:
@@ -249,7 +315,12 @@ class Command(BaseCommand):
             acquire_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
 
             try:
-                self.switch_row(mapping_object, 'mappings', f"Mapping object of '{mapping_value}'", state)
+                self.switch_row(
+                    mapping_object,
+                    'mappings',
+                    f'Mapping object of {self.name_of_mapping_object(mapping_object)}',
+                    state,
+                )
             finally:
                 release_exclusive_lock_of_mapping_value_on_every_node(mapping_value)
 
@@ -337,28 +408,101 @@ class Command(BaseCommand):
 
         return shards
 
-    def get_mapping_objects(self, mapping_values):
+    def get_mapping_objects(self, mapping_values, lookup_values):
         """
-        Returns the mapping objects of ``mapping_values``, read on the primary node, where the command saves them.
-        Raises CommandError for a mapping value that no mapping object has, also when the mapping field cannot read it,
-        such as a slug for a UUIDField.
+        Returns the mapping objects of ``mapping_values``, or of ``lookup_values`` when they are given, read on the
+        primary node, where the command saves them. Raises CommandError for a value that no mapping object has, also
+        when its field cannot read it, such as a slug for a UUIDField.
         """
         mapping_model = get_mapping_class()
+        queryset = mapping_model.objects.using(get_primary_db_alias())
+
+        if lookup_values:
+            values, kind, read = lookup_values, 'lookup', queryset.for_lookup
+        else:
+            values, kind, read = mapping_values, 'mapping', queryset.for_target
+
         mapping_objects = []
         unknown_values = []
 
-        for mapping_value in mapping_values:
+        for value in values:
             try:
-                mapping_objects.append(mapping_model.objects.using(get_primary_db_alias()).for_target(mapping_value))
+                mapping_objects.append(read(value))
             except (mapping_model.DoesNotExist, ValidationError, ValueError):
-                unknown_values.append(mapping_value)
+                unknown_values.append(value)
 
         if unknown_values:
             raise CommandError(
-                'No mapping object has the mapping value {}.'.format(', '.join(f"'{v}'" for v in unknown_values))
+                'No mapping object has the {} value {}.'.format(kind, ', '.join(f"'{v}'" for v in unknown_values))
             )
 
         return mapping_objects
+
+    def get_shards_of(self, mapping_objects):
+        """
+        Returns the shards of ``mapping_objects``, each once, read on the primary node, where the command saves them.
+        """
+        shard_ids = {mapping_object.shard_id for mapping_object in mapping_objects}
+        return list(get_shard_class().objects.using(get_primary_db_alias()).filter(pk__in=shard_ids).order_by('pk'))
+
+    def includes_whole_shards(self, question):
+        """
+        Returns whether the command includes the whole shard of each mapping object that --mapping or --lookup names:
+        True with --whole-shard, False with --noinput, and otherwise the answer to ``question``.
+        """
+        if self.whole_shard:
+            return True
+
+        if self.no_input:
+            return False
+
+        # This question comes before the confirmation, because the confirmation lists the mapping objects that the
+        # answer adds. A script that answers the questions of the command needs --whole-shard or --noinput.
+        return (
+            input(f"{question} Type 'yes' to include the whole shard, or anything else for only the mapping objects: ")
+            == 'yes'
+        )
+
+    def describe_mapping_objects_that_were_not_named(self, shards, named_mapping_objects):
+        """
+        Returns the mapping objects on ``shards`` that ``named_mapping_objects`` does not have, by shard alias, as in
+        ``alpha: 'globex' (2), 'hooli' (5)``, or an empty string when there are none.
+        """
+        mapping_model = get_mapping_class()
+
+        if not (mapping_model and named_mapping_objects):
+            return ''
+
+        named_keys = {mapping_object.pk for mapping_object in named_mapping_objects}
+        descriptions = []
+
+        for shard in shards:
+            names = [
+                self.name_of_mapping_object(mapping_object)
+                for mapping_object in mapping_model.objects.using(get_primary_db_alias())
+                .for_shard(shard)
+                .order_by('pk')
+                if mapping_object.pk not in named_keys
+            ]
+
+            if names:
+                descriptions.append('{}: {}'.format(shard.alias, ', '.join(names)))
+
+        return '; '.join(descriptions)
+
+    @staticmethod
+    def name_of_mapping_object(mapping_object):
+        """
+        Returns the name of ``mapping_object`` in the output: its lookup value in quotes, followed by its mapping value
+        in parentheses when the lookup field is another field than the mapping field.
+        """
+        mapping_value = mapping_value_of(mapping_object)
+        mapping_model = type(mapping_object)
+
+        if mapping_model.lookup_field == mapping_model.mapping_field:
+            return f"'{mapping_value}'"
+
+        return "'{}' ({})".format(mapping_object.serializable_value(mapping_model.lookup_field), mapping_value)
 
     def read_record(self):
         """
