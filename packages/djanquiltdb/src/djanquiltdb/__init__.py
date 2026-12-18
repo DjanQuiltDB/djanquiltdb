@@ -1,6 +1,6 @@
 from enum import Enum
 
-__version__ = '4.7.3'
+__version__ = '4.8.0'
 
 
 default_app_config = 'djanquiltdb.apps.DjanQuiltDBConfig'
