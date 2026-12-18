@@ -127,7 +127,7 @@ source = [
 
 [tool.coverage.report]
 omit = ["*/.tox/*"]
-fail_under = 91
+fail_under = 92
 
 [tool.coverage.html]
 directory = "../coverage"

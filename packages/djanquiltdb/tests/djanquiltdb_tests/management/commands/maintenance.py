@@ -6,11 +6,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest import mock
 
+from django.core.exceptions import ValidationError
 from django.core.management import CommandError, call_command
 from django.db import connections
 from django.test import override_settings
 
 from djanquiltdb.maintenance import acquire_exclusive_lock_of_shard, release_exclusive_lock_of_shard
+from djanquiltdb.models import MappingQuerySet
 from djanquiltdb.postgresql_backend.base import DatabaseWrapper
 from djanquiltdb.postgresql_backend.utils import LockCursorWrapperMixin
 from djanquiltdb.utils import (
@@ -29,7 +31,8 @@ class MaintenanceCommandTestMixin:
     """
     Creates three shards, alpha and gamma on the node 'default' and beta on the node 'other', each with a mapping
     object, and a fourth mapping object on alpha. Gamma and the second mapping object of alpha are in maintenance
-    already, as if someone put them there by hand. Each test gets a directory of its own for the record file.
+    already, as if someone put them there by hand. The mapping objects of the mapping values 1 to 4 have the slugs acme,
+    globex, initech and umbrella, which is the lookup field. Each test gets a directory of its own for the record file.
     """
 
     def setUp(self):
@@ -46,10 +49,18 @@ class MaintenanceCommandTestMixin:
             alias='gamma', node_name='default', schema_name='gamma_schema', state=State.MAINTENANCE
         )
 
-        self.mapping_1 = OrganizationShard.objects.create(shard=self.alpha, organization_id=1, state=State.ACTIVE)
-        self.mapping_2 = OrganizationShard.objects.create(shard=self.alpha, organization_id=2, state=State.MAINTENANCE)
-        self.mapping_3 = OrganizationShard.objects.create(shard=self.beta, organization_id=3, state=State.ACTIVE)
-        self.mapping_4 = OrganizationShard.objects.create(shard=self.gamma, organization_id=4, state=State.ACTIVE)
+        self.mapping_1 = OrganizationShard.objects.create(
+            shard=self.alpha, organization_id=1, slug='acme', state=State.ACTIVE
+        )
+        self.mapping_2 = OrganizationShard.objects.create(
+            shard=self.alpha, organization_id=2, slug='globex', state=State.MAINTENANCE
+        )
+        self.mapping_3 = OrganizationShard.objects.create(
+            shard=self.beta, organization_id=3, slug='initech', state=State.ACTIVE
+        )
+        self.mapping_4 = OrganizationShard.objects.create(
+            shard=self.gamma, organization_id=4, slug='umbrella', state=State.ACTIVE
+        )
 
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -62,6 +73,16 @@ class MaintenanceCommandTestMixin:
         stdout = StringIO()
         call_command('maintenance', *args, '--record', str(self.record_path), '--noinput', stdout=stdout)
         return stdout.getvalue()
+
+    def maintenance_with_answers(self, *args, answers):
+        """
+        Runs the maintenance command with ``args`` and the record file, without --noinput, and gives ``answers`` to its
+        questions in order. Returns the questions that it asked.
+        """
+        with mock.patch('builtins.input', side_effect=answers) as mock_input:
+            call_command('maintenance', *args, '--record', str(self.record_path), stdout=StringIO())
+
+        return [call.args[0] for call in mock_input.call_args_list]
 
     def read_record(self):
         return json.loads(self.record_path.read_text())
@@ -233,6 +254,36 @@ class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
         self.assertEqual(self.states(), states)
         self.assertFalse(self.record_path.exists())
 
+    def test_on_refuses_a_mapping_value_that_the_mapping_field_cannot_read(self):
+        """
+        Case: Run `maintenance on --mapping 1 acme`, where the mapping field is an integer field, which cannot read
+              acme.
+        Expected: CommandError that names acme, nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, "No mapping object has the mapping value 'acme'."):
+            self.maintenance('on', '--mapping', '1', 'acme')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_refuses_a_mapping_value_that_the_mapping_field_rejects_as_invalid(self):
+        """
+        Case: Run `maintenance on --mapping acme`, while the lookup of the mapping object raises ValidationError, as a
+              UUIDField does for a value that is not a UUID.
+        Expected: CommandError that names acme, and no record file is written.
+        """
+        with (
+            mock.patch.object(
+                MappingQuerySet, 'for_target', side_effect=ValidationError('“acme” is not a valid UUID.')
+            ),
+            self.assertRaisesMessage(CommandError, "No mapping object has the mapping value 'acme'."),
+        ):
+            self.maintenance('on', '--mapping', 'acme')
+
+        self.assertFalse(self.record_path.exists())
+
     def test_on_needs_a_selection(self):
         """
         Case: Run `maintenance on` without --shard, --mapping or --all.
@@ -344,6 +395,244 @@ class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
             self.read_record(),
             {'shards': [self.alpha.id, self.beta.id], 'mappings': [self.mapping_1.id, self.mapping_4.id]},
         )
+
+    def test_shard_shorthand(self):
+        """
+        Case: Run `maintenance on -s alpha`.
+        Expected: The same as --shard alpha: alpha and its mapping objects are in maintenance.
+        """
+        self.maintenance('on', '-s', 'alpha')
+
+        self.assertEqual(self.read_record(), {'shards': [self.alpha.id], 'mappings': [self.mapping_1.id]})
+
+    def test_mapping_shorthand(self):
+        """
+        Case: Run `maintenance on -m 3`.
+        Expected: The same as --mapping 3: only the mapping object of the mapping value 3 is in maintenance.
+        """
+        self.maintenance('on', '-m', '3')
+
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_3.id]})
+
+    def test_on_lookup_puts_only_the_mapping_object_into_maintenance(self):
+        """
+        Case: Run `maintenance on --lookup initech`, the slug of the mapping value 3, and `maintenance on -l` with
+              another record.
+        Expected: The mapping object of initech is in maintenance and its shard beta is still active. The record lists
+                  only that mapping object.
+        """
+        self.maintenance('on', '--lookup', 'initech')
+
+        self.assertEqual(self.states()['beta'], State.ACTIVE)
+        self.assertEqual(self.states()[3], State.MAINTENANCE)
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_3.id]})
+
+        self.maintenance('off')
+        self.maintenance('on', '-l', 'initech')
+
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_3.id]})
+
+    def test_on_refuses_an_unknown_lookup_value(self):
+        """
+        Case: Run `maintenance on --lookup acme hooli`, where no mapping object has the slug hooli.
+        Expected: CommandError that names hooli, nothing is put into maintenance and no record file is written.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(CommandError, "No mapping object has the lookup value 'hooli'."):
+            self.maintenance('on', '--lookup', 'acme', 'hooli')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    @override_settings(QUILT_DB={'SHARD_CLASS': 'example.models.Shard', 'PRIMARY_DB_ALIAS': 'default'})
+    def test_lookup_needs_a_mapping_model(self):
+        """
+        Case: Run `maintenance on --lookup acme` in a project without a mapping model.
+        Expected: CommandError, and no record file is written.
+        """
+        with self.assertRaisesMessage(CommandError, 'MAPPING_MODEL'):
+            self.maintenance('on', '--lookup', 'acme')
+
+        self.assertFalse(self.record_path.exists())
+
+    def test_messages_name_a_mapping_object_by_its_lookup_value_and_its_mapping_value(self):
+        """
+        Case: Run `maintenance on --lookup initech`, and then `maintenance off`.
+        Expected: Both name the mapping object by its slug, followed by its mapping value 3, since the lookup field is
+                  another field than the mapping field. The line of the lock names the mapping value, which the lock
+                  has in its name.
+        """
+        output = self.maintenance('on', '--lookup', 'initech')
+
+        self.assertIn("Taking the lock of mapping value '3'", output)
+        self.assertIn("Mapping object of 'initech' (3) is in maintenance.", output)
+
+        output = self.maintenance('off')
+
+        self.assertIn("Mapping object of 'initech' (3) is active.", output)
+
+    def test_on_lookup_of_a_slug_that_a_live_and_a_sandbox_organization_share(self):
+        """
+        Case: Add a sandbox organization with the slug acme on beta, and run `maintenance on -l acme,True`, then
+              `maintenance off`, and `maintenance on -l slug=acme,is_sandbox=1` on a new record.
+        Expected: Each time, only the sandbox organization goes into maintenance, and the live acme stays active. The
+                  output names the sandbox organization as 'acme,True', which -l reads back.
+        """
+        sandbox_acme = OrganizationShard.objects.create(
+            shard=self.beta, organization_id=6, slug='acme', is_sandbox=True, state=State.ACTIVE
+        )
+
+        output = self.maintenance('on', '-l', 'acme,True')
+
+        self.assertIn("Mapping object of 'acme,True' (6) is in maintenance.", output)
+        self.assertEqual(self.states()[6], State.MAINTENANCE)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+        self.maintenance('off')
+        self.record_path.unlink(missing_ok=True)
+        self.maintenance('on', '-l', 'slug=acme,is_sandbox=1')
+
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [sandbox_acme.id]})
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+    def test_on_refuses_a_lookup_value_that_cannot_be_read(self):
+        """
+        Case: Run `maintenance on -l acme,yes`, whose second part is not a boolean for is_sandbox.
+        Expected: CommandError that names the value and the reason, and nothing changes.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(
+            CommandError, "The lookup value 'acme,yes' cannot be read: 'yes' is not a value of the lookup field"
+        ):
+            self.maintenance('on', '-l', 'acme,yes')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
+    def test_on_whole_shard_puts_the_shard_of_each_named_mapping_object_into_maintenance(self):
+        """
+        Case: Run `maintenance on --lookup acme --whole-shard`.
+        Expected: Alpha, the shard of acme, is in maintenance with both of its mapping objects, as with --shard alpha.
+                  Beta and its mapping object stay active. The record lists alpha and acme.
+        """
+        self.maintenance('on', '--lookup', 'acme', '--whole-shard')
+
+        self.assertEqual(
+            self.states(),
+            {
+                'alpha': State.MAINTENANCE,
+                'beta': State.ACTIVE,
+                'gamma': State.MAINTENANCE,
+                1: State.MAINTENANCE,
+                2: State.MAINTENANCE,
+                3: State.ACTIVE,
+                4: State.ACTIVE,
+            },
+        )
+        self.assertEqual(self.read_record(), {'shards': [self.alpha.id], 'mappings': [self.mapping_1.id]})
+
+    def test_on_whole_shard_shorthand_puts_each_shard_into_maintenance_once(self):
+        """
+        Case: Run `maintenance on -m 1 2 3 -w`, where 1 and 2 are both on alpha.
+        Expected: Alpha and beta are in maintenance with their mapping objects, and the record lists each of them once.
+        """
+        self.maintenance('on', '-m', '1', '2', '3', '-w')
+
+        self.assertEqual(
+            self.read_record(),
+            {'shards': [self.alpha.id, self.beta.id], 'mappings': [self.mapping_1.id, self.mapping_3.id]},
+        )
+
+    def test_on_whole_shard_names_the_mapping_objects_that_were_not_named(self):
+        """
+        Case: Add the mapping object hooli to alpha, and run `maintenance on --lookup acme --whole-shard` without
+              --noinput, answering yes.
+        Expected: The confirmation names globex and hooli, the mapping objects of alpha that were not named, which go
+                  into maintenance with alpha.
+        """
+        OrganizationShard.objects.create(shard=self.alpha, organization_id=5, slug='hooli', state=State.ACTIVE)
+
+        questions = self.maintenance_with_answers('on', '--lookup', 'acme', '--whole-shard', answers=['yes'])
+
+        self.assertEqual(len(questions), 1)
+        self.assertIn("alpha: 'globex' (2), 'hooli' (5)", questions[0])
+        self.assertEqual(self.states()[5], State.MAINTENANCE)
+
+    def test_on_asks_whether_to_include_the_whole_shard(self):
+        """
+        Case: Run `maintenance on --lookup acme` without --whole-shard and without --noinput, and answer yes to the
+              question whether to include the whole shard, and yes to the confirmation.
+        Expected: Two questions, and alpha is in maintenance with its mapping objects, as with --whole-shard.
+        """
+        questions = self.maintenance_with_answers('on', '--lookup', 'acme', answers=['yes', 'yes'])
+
+        self.assertEqual(len(questions), 2)
+        self.assertIn('whole shard', questions[0])
+        self.assertEqual(self.read_record(), {'shards': [self.alpha.id], 'mappings': [self.mapping_1.id]})
+
+    def test_on_puts_only_the_mapping_object_into_maintenance_when_the_whole_shard_is_declined(self):
+        """
+        Case: Run `maintenance on --lookup acme` without --whole-shard and without --noinput, and answer no to the
+              question whether to include the whole shard, and yes to the confirmation.
+        Expected: Only acme is in maintenance, and alpha stays active.
+        """
+        self.maintenance_with_answers('on', '--lookup', 'acme', answers=['no', 'yes'])
+
+        self.assertEqual(self.states()['alpha'], State.ACTIVE)
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_1.id]})
+
+    def test_whole_shard_needs_mapping_or_lookup(self):
+        """
+        Case: Run `maintenance on --shard alpha --whole-shard`.
+        Expected: CommandError, and no record file is written.
+        """
+        with self.assertRaisesMessage(CommandError, '--whole-shard'):
+            self.maintenance('on', '--shard', 'alpha', '--whole-shard')
+
+        self.assertFalse(self.record_path.exists())
+
+    def test_off_whole_shard_restores_the_shard_of_the_named_mapping_object(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off --lookup initech --whole-shard`.
+        Expected: Beta, the shard of initech, and initech are active again. Alpha and the other mapping objects stay in
+                  maintenance, and the record still lists them.
+        """
+        self.maintenance('on', '--all')
+        self.maintenance('off', '--lookup', 'initech', '--whole-shard')
+
+        self.assertEqual(self.states()['beta'], State.ACTIVE)
+        self.assertEqual(self.states()[3], State.ACTIVE)
+        self.assertEqual(self.states()['alpha'], State.MAINTENANCE)
+        self.assertEqual(
+            self.read_record(), {'shards': [self.alpha.id], 'mappings': [self.mapping_1.id, self.mapping_4.id]}
+        )
+
+    def test_off_asks_whether_to_include_the_whole_shard(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off --lookup initech` without --noinput, and answer yes to
+              the question whether to include the whole shard, and yes to the confirmation.
+        Expected: Beta and initech are active again, as with --whole-shard.
+        """
+        self.maintenance('on', '--all')
+        questions = self.maintenance_with_answers('off', '--lookup', 'initech', answers=['yes', 'yes'])
+
+        self.assertIn('whole shard', questions[0])
+        self.assertEqual(self.states()['beta'], State.ACTIVE)
+        self.assertEqual(self.states()[3], State.ACTIVE)
+
+    def test_off_lookup_with_noinput_restores_only_the_mapping_object(self):
+        """
+        Case: Run `maintenance on --all`, then `maintenance off --lookup initech --noinput`.
+        Expected: Initech is active again, and its shard beta stays in maintenance, since --noinput does not include
+                  the whole shard.
+        """
+        self.maintenance('on', '--all')
+        self.maintenance('off', '--lookup', 'initech')
+
+        self.assertEqual(self.states()[3], State.ACTIVE)
+        self.assertEqual(self.states()['beta'], State.MAINTENANCE)
 
     def test_off_reports_a_recorded_row_that_is_no_longer_in_maintenance(self):
         """

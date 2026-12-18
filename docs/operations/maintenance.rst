@@ -7,16 +7,22 @@ Introduction
 
 A shard or a tenant is in maintenance while work is done on it. A new shard starts in maintenance until you activate it
 (see :doc:`/guides/shard_model`), and ``move_shard_to_node`` and ``move_data_to_shard`` put the shards and tenants that
-they move in maintenance until the move ends. While a shard or a tenant is in maintenance, its requests get a 503
-response, or the view that ``STATE_EXCEPTION_VIEW`` names (see :ref:`exception_middleware`), the tasks of the celery
-plugin are retried, and commands such as ``flush`` skip it.
+they move in maintenance until the move ends. Entering a shard or a tenant in maintenance raises ``StateException``:
+its requests get a 503 response, or the response of the view that ``STATE_EXCEPTION_VIEW`` names (see
+:ref:`exception_middleware`), the tasks of the celery plugin are retried, and commands such as ``flush`` skip it.
+
+The move commands also hold exclusive locks of what they move until the move ends. Most requests and tasks of a shard
+or a tenant that is moved wait for these locks, and enter the shard once the move is done. Some get the response of a
+shard in maintenance instead, such as a request that comes in while the command waits for the lock of the shard (see
+:ref:`mapping_model_locks`, :doc:`move_shard_to_node` and :doc:`move_data_to_shard`).
 
 ``maintenance`` gives you the same for a maintenance window of your own, such as an upgrade whose migration rewrites the
 data in the shards (for example, the migration in :ref:`giving_a_mode_to_a_model_that_had_none`), work on a node, or
 any other change during which the tenants have to stay out. It puts shards and tenants into maintenance under the same
 exclusive advisory locks that the move commands take, so that the requests and tasks that are inside a shard finish
-before the window starts. Setting ``state`` by hand skips those locks: a request or task that entered a shard before
-keeps writing after the window has started.
+before the window starts. Unlike the move commands, it releases the locks once the window has started, so every request
+gets the response of a shard in maintenance until ``maintenance off``. Setting ``state`` by hand skips those locks: a
+request or task that entered a shard before keeps writing after the window has started.
 
 ``maintenance on`` writes what it changed to a record file, and ``maintenance off`` ends the window for exactly what the
 record lists. A shard that was in maintenance before ``on``, such as a new shard that is not activated yet, is not
@@ -30,10 +36,19 @@ Command usage
   manage.py maintenance on --all --record /var/tmp/maintenance.json
   manage.py maintenance off --record /var/tmp/maintenance.json
 
+To put one tenant into maintenance with its shard, name it by its lookup value, such as its slug (see
+:ref:`lookup_field`), and add ``--whole-shard``:
+
+.. code-block:: console
+
+  manage.py maintenance on -l acme -w --record /var/tmp/acme.json
+  manage.py maintenance off --record /var/tmp/acme.json
+
 Steps
 -----
-1. ``on`` refuses a record file that exists, and an alias or mapping value that no shard or mapping object has, before
-   it changes anything. It then creates the record file.
+1. ``on`` refuses a record file that exists, and an alias, mapping value or lookup value that no shard or mapping
+   object has, before it changes anything. With ``--mapping`` or ``--lookup``, it then decides whether to include the
+   whole shard of each mapping object, as ``--whole-shard`` describes. It then creates the record file.
 
 2. For each shard, it takes the exclusive advisory lock of the shard on the node of the shard, switches the shard as
    step 3 describes, and releases the lock. Then, for each mapping object on the shard, it takes the exclusive advisory
@@ -79,15 +94,33 @@ Whether to put the selection into maintenance, or to restore what the record lis
 ~~~~~~~~~~~~
 The record file. Required for both.
 
-``--shard``
-~~~~~~~~~~~
+``-s``, ``--shard``
+~~~~~~~~~~~~~~~~~~~
 One or more shard aliases. With ``on``, each shard and every mapping object on it go into maintenance. With ``off``,
 only these shards and their mapping objects that the record lists are restored.
 
-``--mapping``
-~~~~~~~~~~~~~
+``-m``, ``--mapping``
+~~~~~~~~~~~~~~~~~~~~~
 One or more mapping values. With ``on``, the mapping objects of these values go into maintenance, and their shards do
-not. With ``off``, only these mapping objects are restored, if the record lists them. Needs a mapping model.
+not, unless the whole shard is included (see ``--whole-shard``). With ``off``, only these mapping objects are restored,
+if the record lists them. Needs a mapping model.
+
+``-l``, ``--lookup``
+~~~~~~~~~~~~~~~~~~~~
+One or more values of the lookup field of the mapping model, such as slugs (see :ref:`lookup_field`). Otherwise the
+same as ``--mapping``. Without a lookup field, the lookup field is the mapping field, and ``--lookup`` is the same as
+``--mapping``. When the lookup field has several fields, each value has a part for each field, separated by commas,
+such as ``acme,True`` or ``acme,is_sandbox=1``, as :ref:`shell <lookup_values_on_the_command_line>` reads them.
+
+``-w``, ``--whole-shard``
+~~~~~~~~~~~~~~~~~~~~~~~~~
+With ``--mapping`` or ``--lookup``, include the whole shard of each mapping object, as ``--shard`` does for that shard.
+With ``on``, the shard of each mapping object goes into maintenance with every mapping object on it, also the ones that
+you did not name. The confirmation lists those by shard. With ``off``, the shard of each mapping object is restored
+with every mapping object on it that the record lists.
+
+Without ``--whole-shard``, the command asks whether to include the whole shard. With ``--no-input``, it does not ask,
+and includes only the mapping objects.
 
 ``--all``
 ~~~~~~~~~
@@ -100,13 +133,22 @@ Silence the output.
 
 ``--no-input``
 ~~~~~~~~~~~~~~
-Skip the confirmation prompt.
+Skip the confirmation prompt, and the question whether to include the whole shard.
+
+Output
+------
+The output names a shard by its alias, and a mapping object by its lookup value, followed by its mapping value in
+parentheses when the lookup field is another field than the mapping field, as in
+``Mapping object of 'acme' (17) is in maintenance.`` When the lookup field has several fields, the lookup value has
+their values separated by commas, without the last ones that have their default, as in ``'acme,True' (18)`` for a
+sandbox tenant and ``'acme' (17)`` for a live one. You can pass it to ``--lookup`` as it is. The line about the lock of
+a mapping object names the mapping value, because the lock is named after the mapping value.
 
 Operational notes
 -----------------
 A mapping object in maintenance stops ``use_shard_for()`` only. ``use_shard()`` with the shard, ``UseShardMiddleware``,
 and a task that is sent with the shard rather than with a mapping value still enter the shard. Put the shard into
-maintenance, with ``--shard`` or ``--all``, when nothing may write to it.
+maintenance, with ``--shard``, ``--all`` or ``--whole-shard``, when nothing may write to it.
 
 The command saves each state on the primary node, because the shard registry and the mapping table are mirrored. With
 replication lag, a process on another node can read the row as active for a moment after the command saved it, as

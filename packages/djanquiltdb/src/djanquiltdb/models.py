@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.contrib.sessions.base_session import AbstractBaseSession
+from django.core.exceptions import ValidationError
 from django.db import connections, models, router, transaction
 from django.db.models import Q
 
@@ -41,9 +42,129 @@ class MappingQuerySet(models.QuerySet):
 
         return self.get(**{field: target_value})
 
+    def for_lookup(self, lookup_value):
+        """
+        Returns the single mapping for ``lookup_value``, looked up on the model's lookup fields, which are the mapping
+        field unless ``@shard_mapping_model(lookup_field=...)`` names others. ``lookup_value`` takes the forms that
+        ``lookup_value_by_field()`` describes. Raises the model's ``DoesNotExist`` when there is none, and ValueError
+        for a lookup value that does not fit the lookup fields.
+        """
+        return self.get(**lookup_value_by_field(self.model, lookup_value))
+
     def for_shard(self, shard):
         """Every mapping pointing at ``shard``."""
         return self.filter(shard_id=shard.id)
+
+
+def describe_lookup_fields(mapping_model):
+    """
+    Returns the number and names of the lookup fields of ``mapping_model`` for a message, as in "2 fields (slug,
+    is_sandbox)".
+    """
+    field_names = mapping_model.lookup_field
+    return '{} field{} ({})'.format(len(field_names), '' if len(field_names) == 1 else 's', ', '.join(field_names))
+
+
+def lookup_value_by_field(mapping_model, lookup_value):
+    """
+    Returns ``lookup_value`` as a dict of lookup field name to value, for the lookup fields of ``mapping_model``. A
+    lookup value works like the arguments of a function whose parameters are the lookup fields, with the defaults of
+    ``lookup_defaults``:
+
+    * a dict gives values by field name, such as ``{'slug': 'acme', 'is_sandbox': True}``;
+    * a tuple or a list gives them in the order of the lookup fields, such as ``('acme', True)``;
+    * any other value is the value of the first lookup field, such as ``'acme'``.
+
+    A lookup field that is not given takes its default. Raises ValueError for a field without a value, for more values
+    than there are lookup fields, and for a name that is not a lookup field.
+    """
+    field_names = mapping_model.lookup_field
+
+    if isinstance(lookup_value, dict):
+        for field_name in lookup_value:
+            if field_name not in field_names:
+                raise ValueError(
+                    "The lookup value {!r} names '{}', which is not a lookup field of the {} model.".format(
+                        lookup_value, field_name, mapping_model.__name__
+                    )
+                )
+
+        given = dict(lookup_value)
+    else:
+        values = tuple(lookup_value) if isinstance(lookup_value, (tuple, list)) else (lookup_value,)
+
+        if len(values) > len(field_names):
+            raise ValueError(
+                'The lookup value {!r} has {} parts, and the lookup field has {}.'.format(
+                    lookup_value, len(values), describe_lookup_fields(mapping_model)
+                )
+            )
+
+        given = dict(zip(field_names, values))
+
+    by_field = {}
+
+    for field_name in field_names:
+        if field_name in given:
+            by_field[field_name] = given[field_name]
+        elif field_name in mapping_model.lookup_defaults:
+            by_field[field_name] = mapping_model.lookup_defaults[field_name]
+        else:
+            raise ValueError(
+                "The lookup value {!r} has no value for the lookup field '{}'.".format(lookup_value, field_name)
+            )
+
+    return by_field
+
+
+def lookup_value_from_command_line(mapping_model, text):
+    """
+    Returns the lookup value that the command-line option ``text`` gives, as a dict of lookup field name to value, as
+    the ``-l`` option of the ``shell`` and ``maintenance`` commands reads it. A single lookup field takes the whole
+    text. For several lookup fields, the text has a part for each field, separated by commas: in the order of the lookup
+    fields, such as ``acme,True``, or by name, such as ``is_sandbox=True``, after the parts by position. A part is by
+    name when it starts with the name of a lookup field and ``=``. Each part is converted by its field, and a lookup
+    field that is not given takes its default. Raises ValueError with the reason when the text cannot be read.
+    """
+    field_names = mapping_model.lookup_field
+
+    if len(field_names) == 1:
+        given = {field_names[0]: text}
+    else:
+        parts = text.split(',')
+        given = {}
+        named_part_seen = False
+
+        for position, part in enumerate(parts):
+            field_name, separator, value = part.partition('=')
+
+            if separator and field_name in field_names:
+                named_part_seen = True
+            elif named_part_seen:
+                raise ValueError("The part '{}' comes after a part by name in '{}'.".format(part, text))
+            elif position >= len(field_names):
+                raise ValueError(
+                    "The lookup value '{}' has {} parts, and the lookup field has {}.".format(
+                        text, len(parts), describe_lookup_fields(mapping_model)
+                    )
+                )
+            else:
+                field_name, value = field_names[position], part
+
+            if field_name in given:
+                raise ValueError("The lookup field '{}' is given more than once in '{}'.".format(field_name, text))
+
+            given[field_name] = value
+
+    converted = {}
+
+    for field_name, value in given.items():
+        try:
+            converted[field_name] = mapping_model._meta.get_field(field_name).to_python(value)
+        except ValidationError:
+            raise ValueError("'{}' is not a value of the lookup field '{}'.".format(value, field_name))
+
+    return lookup_value_by_field(mapping_model, converted)
 
 
 class BaseShard(models.Model):

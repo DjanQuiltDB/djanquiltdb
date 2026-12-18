@@ -1212,6 +1212,122 @@ class UseShardForTestCase(ShardingTestCase):
         )
         mock_try_to_acquire_lock.assert_called_once_with('shard_{}'.format(self.shard1.id), xact=True)
 
+    def test_use_shard_for_a_lookup_value(self):
+        """
+        Case: Enter use_shard_for with lookup='acme', where slug is the lookup field and acme is the slug of the mapping
+              object of the mapping value 1.
+        Expected: The shard of that mapping object is entered, and the options have its mapping value 1.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+
+        with use_shard_for(lookup='acme') as env:
+            self.assertEqual(env.options.shard_id, self.shard1.id)
+            self.assertEqual(env.options.mapping_value, 1)
+
+    def test_use_shard_for_a_lookup_value_of_several_fields(self):
+        """
+        Case: Give the live mapping object of the mapping value 1 the slug acme, add a sandbox mapping object with the
+              mapping value 3 and the same slug, and enter use_shard_for with lookup=('acme', True), and then with
+              lookup={'slug': 'acme'}.
+        Expected: The options have the mapping value 3 of the sandbox mapping object, and then the mapping value 1 of
+                  the live one, because is_sandbox is False when it is not given.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+        OrganizationShard.objects.create(organization_id=3, shard=self.shard1, slug='acme', is_sandbox=True)
+
+        with use_shard_for(lookup=('acme', True)) as env:
+            self.assertEqual(env.options.mapping_value, 3)
+
+        with use_shard_for(lookup={'slug': 'acme'}) as env:
+            self.assertEqual(env.options.mapping_value, 1)
+
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.try_to_acquire_shared_advisory_lock')
+    @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.acquire_advisory_lock_for_each_key')
+    def test_use_shard_for_a_lookup_value_takes_the_lock_of_its_mapping_value(
+        self, mock_acquire_lock, mock_try_to_acquire_lock
+    ):
+        """
+        Case: Enter use_shard_for with lookup='acme', the slug of the mapping object of the mapping value 1.
+        Expected: The lock of the mapping value 1 is taken, and the lock of its shard is tried, as for use_shard_for(1).
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+
+        with use_shard_for(lookup='acme'):
+            pass
+
+        mock_acquire_lock.assert_called_once_with(['mapping_1'], shared=True, xact=True)
+        mock_try_to_acquire_lock.assert_called_once_with('shard_{}'.format(self.shard1.id), xact=True)
+
+    @mock.patch('djanquiltdb.router.set_active_connection')
+    def test_use_shard_for_a_lookup_value_of_a_mapping_object_in_maintenance(self, mock_set_active_connection):
+        """
+        Case: Enter use_shard_for with lookup='globex', the slug of the mapping object of the mapping value 2, which is
+              in maintenance, once with active_only_schemas and once without.
+        Expected: StateException with active_only_schemas, and the shard is entered without it.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard2.pk).update(slug='globex')
+
+        with self.assertRaises(StateException):
+            with use_shard_for(lookup='globex'):
+                pass
+
+        self.assertFalse(mock_set_active_connection.called)
+
+        with use_shard_for(lookup='globex', active_only_schemas=False) as env:
+            self.assertEqual(env.options.mapping_value, 2)
+
+    def test_use_shard_for_a_lookup_value_without_locks(self):
+        """
+        Case: Enter use_shard_for with lookup='acme' and lock set to False.
+        Expected: The shard of the mapping object whose slug is acme is entered.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+
+        with use_shard_for(lookup='acme', lock=False) as env:
+            self.assertEqual(env.options.shard_id, self.shard1.id)
+            self.assertEqual(env.options.mapping_value, 1)
+
+    def test_use_shard_for_a_lookup_value_that_is_entered_twice(self):
+        """
+        Case: Enter and leave one use_shard_for with lookup='acme', move the slug acme to the mapping object of the
+              mapping value 2, which is active, and enter the same use_shard_for again.
+        Expected: The second entry reads the lookup value again and has the mapping value 2.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+        context = use_shard_for(lookup='acme')
+
+        with context as env:
+            self.assertEqual(env.options.mapping_value, 1)
+
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='initech')
+        OrganizationShard.objects.filter(pk=self.org_shard2.pk).update(slug='acme', state=State.ACTIVE)
+
+        with context as env:
+            self.assertEqual(env.options.mapping_value, 2)
+
+    def test_use_shard_for_a_lookup_value_and_a_mapping_value(self):
+        """
+        Case: Construct use_shard_for with both a mapping value and a lookup value, and with neither.
+        Expected: ValueError both times.
+        """
+        with self.assertRaisesMessage(ValueError, 'Give either a mapping value or a lookup value.'):
+            use_shard_for(1, lookup='acme')
+
+        with self.assertRaisesMessage(ValueError, 'Give either a mapping value or a lookup value.'):
+            use_shard_for()
+
+    def test_use_shard_for_the_mapping_value_none(self):
+        """
+        Case: Construct use_shard_for(None), as the session store does for a session without a shard selector, and
+              enter it.
+        Expected: Entering raises OrganizationShard.DoesNotExist, since None is a mapping value that no mapping object
+                  has.
+        """
+        context = use_shard_for(None)
+
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            context.enable()
+
 
 class UseShardInsideEnteredUseShardTestCase(ShardingTransactionTestCase):
     """
@@ -1965,6 +2081,113 @@ class UseShardForReadsTheMappingValueUnderItsLockTestCase(ShardingTransactionTes
 
         self.assertTrue(self.lock_is_free('default', 'mapping_3'))
 
+    def test_constructing_use_shard_for_a_lookup_value_runs_no_statements(self):
+        """
+        Case: Construct use_shard_for for a lookup value without entering it.
+        Expected: No statements run, because use_shard_for reads the lookup value when it is entered.
+        """
+        with CaptureQueriesContext(connections['default']) as captured:
+            use_shard_for(lookup='acme')
+
+        self.assertEqual(captured.captured_queries, [])
+
+    def test_entering_use_shard_for_a_lookup_value_that_the_mapping_table_does_not_have_raises(self):
+        """
+        Case: Construct use_shard_for for a lookup value that no mapping object has, and enter it.
+        Expected: Entering raises OrganizationShard.DoesNotExist, and no lock of a mapping value is held afterwards.
+        """
+        context = use_shard_for(lookup='initech')
+
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            context.enable()
+
+        self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+        self.assertTrue(self.lock_is_free('default', 'mapping_2'))
+
+    def test_use_shard_for_a_lookup_value_that_moves_while_waiting_for_the_lock(self):
+        """
+        Case: Enter use_shard_for with lookup='acme', the slug of the mapping value 1. Right after use_shard_for takes
+              the lock of the mapping value 1, the slug acme moves to the mapping value 2, whose shard is on the other
+              node.
+        Expected: use_shard_for releases the lock of the mapping value 1, takes the lock of the mapping value 2, and
+                  enters the shard of the mapping value 2.
+        """
+        OrganizationShard.objects.filter(organization_id=1).update(slug='acme')
+        OrganizationShard.objects.filter(organization_id=2).update(slug='globex')
+        take_locks_on_node = use_shard_for.take_locks_on_node
+        taken_lock_keys = []
+
+        def take_locks_and_move_the_slug_the_first_time(context, node_name, lock_keys):
+            take_locks_on_node(context, node_name, lock_keys)
+            taken_lock_keys.append(lock_keys)
+
+            if len(taken_lock_keys) == 1:
+                OrganizationShard.objects.filter(organization_id=1).update(slug='acme-old')
+                OrganizationShard.objects.filter(organization_id=2).update(slug='acme')
+
+        with mock.patch.object(
+            use_shard_for,
+            'take_locks_on_node',
+            autospec=True,
+            side_effect=take_locks_and_move_the_slug_the_first_time,
+        ):
+            with use_shard_for(lookup='acme') as env:
+                self.assertEqual(env.options.mapping_value, 2)
+                self.assertEqual(env.options.shard_id, self.shard_on_other_node.id)
+                self.assertTrue(self.lock_is_free('default', 'mapping_1'))
+                self.assertFalse(self.lock_is_free('default', 'mapping_2'))
+
+        self.assertEqual(taken_lock_keys, [['mapping_1'], ['mapping_2']])
+        self.assertTrue(self.lock_is_free('default', 'mapping_2'))
+
+    def test_outermost_use_shard_for_a_lookup_value_reads_the_lookup_value_before_and_under_the_lock(self):
+        """
+        Case: Construct, enter and leave use_shard_for a lookup value while no use_shard is entered.
+        Expected: Five statements: a read of the lookup value, the lock of its mapping value, a read of the lookup value
+                  and its shard under that lock, an attempt to take the lock of the shard, and the releases of both
+                  locks in one statement.
+        """
+        OrganizationShard.objects.filter(organization_id=1).update(slug='acme')
+        shard_key = LockCursorWrapperMixin.get_int_from_key('shard_{}'.format(self.shard.id))
+        mapping_key = LockCursorWrapperMixin.get_int_from_key('mapping_1')
+
+        with CaptureQueriesContext(connections['default']) as captured:
+            with use_shard_for(lookup='acme'):
+                pass
+
+        statements = [query['sql'] for query in captured.captured_queries]
+
+        self.assertEqual(len(statements), 5)
+        self.assertIn('"example_organizationshard"', statements[0])
+        self.assertEqual(statements[1], 'SELECT pg_advisory_lock_shared({});'.format(mapping_key))
+        self.assertIn('"example_organizationshard"', statements[2])
+        self.assertIn('"example_shard"', statements[2])
+        self.assertEqual(statements[3], 'SELECT pg_try_advisory_lock_shared({});'.format(shard_key))
+        self.assertEqual(
+            statements[4],
+            'SELECT pg_advisory_unlock_shared({}), pg_advisory_unlock_shared({});'.format(shard_key, mapping_key),
+        )
+
+    def test_function_decorated_with_use_shard_for_a_lookup_value(self):
+        """
+        Case: Call a function that is decorated with use_shard_for(lookup='acme') twice, moving the slug acme from the
+              mapping value 1 to the mapping value 2 in between.
+        Expected: Each call enters the shard of the mapping object that has the slug acme at that moment.
+        """
+        OrganizationShard.objects.filter(organization_id=1).update(slug='acme')
+        entered_shard_ids = []
+
+        @use_shard_for(lookup='acme')
+        def remember_the_shard():
+            entered_shard_ids.append(get_active_connection().shard_id)
+
+        remember_the_shard()
+        OrganizationShard.objects.filter(organization_id=1).update(slug='acme-old')
+        OrganizationShard.objects.filter(organization_id=2).update(slug='acme')
+        remember_the_shard()
+
+        self.assertEqual(entered_shard_ids, [self.shard.id, self.shard_on_other_node.id])
+
     def test_outermost_use_shard_for_reads_the_mapping_value_once(self):
         """
         Case: Construct, enter and leave use_shard_for a mapping value while no use_shard is entered.
@@ -2428,6 +2651,82 @@ class GetShardForTestCase(ShardingTestCase):
         Expected: Shard selected on field 'slug'.
         """
         self.assertEqual(get_shard_for('test_slug', field='slug'), self.shard1)
+
+    def test_lookup(self):
+        """
+        Case: Use get_shard_for with lookup='test_slug', where slug is the lookup field of the mapping model.
+        Expected: The shard of the mapping object whose slug is test_slug.
+        """
+        self.assertEqual(get_shard_for(lookup='test_slug'), self.shard1)
+
+    def test_lookup_of_several_fields(self):
+        """
+        Case: Add a sandbox organization with the slug test_slug on another shard, and use get_shard_for with
+              lookup=('test_slug', True), lookup={'slug': 'test_slug', 'is_sandbox': False} and lookup='test_slug'.
+        Expected: The shard of the sandbox organization for the first, and the shard of the live one for the others,
+                  because is_sandbox is False when it is not given.
+        """
+        with mock.patch('djanquiltdb.utils.create_schema_on_node'):
+            sandbox_shard = Shard.objects.create(
+                alias='sandbox_sharding', schema_name='sandbox_schema', node_name='default', state=State.ACTIVE
+            )
+
+        OrganizationShard.objects.create(organization_id=2, shard=sandbox_shard, slug='test_slug', is_sandbox=True)
+
+        self.assertEqual(get_shard_for(lookup=('test_slug', True)), sandbox_shard)
+        self.assertEqual(get_shard_for(lookup={'slug': 'test_slug', 'is_sandbox': False}), self.shard1)
+        self.assertEqual(get_shard_for(lookup='test_slug'), self.shard1)
+
+    def test_lookup_of_a_value_that_no_mapping_object_has(self):
+        """
+        Case: Use get_shard_for with lookup='other_slug', a slug that no mapping object has.
+        Expected: DoesNotExist of the mapping model.
+        """
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            get_shard_for(lookup='other_slug')
+
+    def test_lookup_checks_the_state(self):
+        """
+        Case: Use get_shard_for with lookup='test_slug' while the mapping object is in maintenance, once with
+              active_only and once without.
+        Expected: StateException with active_only, the shard without it.
+        """
+        self.org_shard1.state = State.MAINTENANCE
+        self.org_shard1.save(update_fields=['state'])
+
+        with self.assertRaises(StateException):
+            get_shard_for(lookup='test_slug')
+
+        self.assertEqual(get_shard_for(lookup='test_slug', active_only=False), self.shard1)
+
+    def test_lookup_and_a_mapping_value(self):
+        """
+        Case: Use get_shard_for with both a mapping value and a lookup value, and with neither.
+        Expected: ValueError both times.
+        """
+        with self.assertRaisesMessage(ValueError, 'Give either a mapping value or a lookup value.'):
+            get_shard_for(1, lookup='test_slug')
+
+        with self.assertRaisesMessage(ValueError, 'Give either a mapping value or a lookup value.'):
+            get_shard_for()
+
+    def test_mapping_value_none(self):
+        """
+        Case: Use get_shard_for(None).
+        Expected: DoesNotExist of the mapping model, since None is a mapping value that no mapping object has.
+        """
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            get_shard_for(None)
+
+    def test_lookup_and_a_field(self):
+        """
+        Case: Use get_shard_for with a lookup value and a field.
+        Expected: ValueError, since a lookup value is read by the lookup field.
+        """
+        with self.assertRaisesMessage(
+            ValueError, 'Give field only with a mapping value. A lookup value is read by the lookup field.'
+        ):
+            get_shard_for(lookup='test_slug', field='slug')
 
 
 class CreateSchemaOnNodeTestCase(ShardingTestCase):

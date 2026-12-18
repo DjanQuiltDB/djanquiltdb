@@ -1,11 +1,12 @@
 celery
 ======
-This plugin makes DjanQuiltDB and `Celery <https://docs.celeryq.dev/>`_ work together. Its decorators turn a function
-into a Celery task that runs in one shard, with ``shared_task_for_shard``, or in the public schema of one node, with
-``shared_task_for_node``. That shard or schema is the *target* of the task. ``for_shard()`` and ``for_node()`` send a
-task to a target, and the keyword arguments of the task can identify the target too. A task can also run in the shard
-that is active where the task is sent. A task whose shard is in maintenance is retried. A *fan-out* sends a task once to
-every shard, or once to every node. Install the plugin through an extra of ``djanquiltdb`` itself::
+This plugin makes DjanQuiltDB and `Celery <https://docs.celeryq.dev/>`_ work together. Its Celery app class,
+``QuiltCelery``, has ``task_for_*`` methods that turn a function into a Celery task that runs in one shard, with
+``app.task_for_shard``, or in the public schema of one node, with ``app.task_for_node``. That shard or schema is the
+*target* of the task. ``for_shard()`` and ``for_node()`` send a task to a target, and the keyword arguments of the task
+can identify the target too. A task can also run in the shard that is active where the task is sent. A task whose shard
+is in maintenance is retried. A *fan-out* sends a task once to every shard, or once to every node. Install the plugin
+through an extra of ``djanquiltdb`` itself::
 
     pip install djanquiltdb[celery]
 
@@ -24,12 +25,14 @@ Plugin release |celery-version|.
 Things to know
 --------------
 
-* The ``shared_task_for_*`` decorators create a shared task, as ``celery.shared_task()`` does, which belongs to the app
-  that is current. The ``task_for_*`` methods of a ``QuiltCelery`` app create a task of that app, as ``app.task()``
-  does. See :doc:`tasks`.
+* The ``task_for_*`` methods of a ``QuiltCelery`` app create a task of that app, as ``app.task()`` does. The
+  ``shared_task_for_*`` decorators create a shared task, as ``celery.shared_task()`` does, which belongs to the app that
+  is current. Create the tasks of your project with the methods, and use the decorators only in code that cannot import
+  the app, such as a reusable app. These pages name the methods, and what they say holds for the decorators too. See
+  :doc:`tasks`.
 * The function of a task receives a keyword argument that identifies the target only when the function declares that
-  keyword argument by name, and ``**kwargs`` does not receive it. For a task of ``shared_task_for_shard``, that keyword
-  argument is ``shard_id`` or the mapping field of the ``MAPPING_MODEL``. For a task of ``shared_task_for_node``, it is
+  keyword argument by name, and ``**kwargs`` does not receive it. For a task of ``task_for_shard``, that keyword
+  argument is ``shard_id`` or the mapping field of the ``MAPPING_MODEL``. For a task of ``task_for_node``, it is
   ``node_name``. A function that declares it can also receive it by position. A function that declares ``shard_id`` or
   ``node_name`` receives the target that the task runs in, however the task is sent. See :doc:`tasks` and
   :doc:`fan_out`.
@@ -38,7 +41,7 @@ Things to know
   :doc:`tasks`.
 * Sending a task without a target, or building its signature without one, raises ``TaskShardError`` or
   ``TaskNodeError`` before anything is published. Both inherit from ``TaskQuiltError``. See :doc:`tasks`.
-* Only a task that is decorated with ``shared_task_for_active_shard``, or with ``inherit_active_shard=True``, runs in
+* Only a task that is decorated with ``task_for_active_shard``, or with ``inherit_active_shard=True``, runs in
   the shard that is active where the task is sent. The shard of ``for_shard()`` and a shard in the keyword arguments
   take precedence over that shard. The public schema of a node is not a shard, so it is not inherited. See :doc:`tasks`.
 * The plugin resolves the target when the task is sent or when its signature is built, also for ``delay_on_commit()``
@@ -57,7 +60,7 @@ Things to know
 * Celery retries an eager task, with ``task_always_eager``, only when ``task_eager_propagates`` is off, and runs its
   retries at once, without their countdown. See :doc:`tasks`.
 * A fan-out skips the shards that are in maintenance, unless ``include_maintenance`` is True. A task of
-  ``shared_task_for_every_shard`` that is sent inside ``use_shard()`` also runs in every shard. See :doc:`fan_out`.
+  ``task_for_every_shard`` that is sent inside ``use_shard()`` also runs in every shard. See :doc:`fan_out`.
 * ``aggregate_per_shard()`` builds a Celery chord, which needs a result backend. See :doc:`fan_out`.
 * A type checker cannot follow the names that DjanQuiltDB serves, such as ``djanquiltdb.decorators.celery``. Point the
   type checker at the modules that define these names. See :doc:`api`.

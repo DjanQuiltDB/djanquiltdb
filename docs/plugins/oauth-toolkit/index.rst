@@ -62,8 +62,9 @@ Things to know
   registration (``DCR_ENABLED``) registers an application in the shard of the session, and its registration access
   tokens have no shard selector. The resource server mode of the toolkit (``RESOURCE_SERVER_INTROSPECTION_URL``) only
   works with an authorization server that issues tokens of this plugin. See :doc:`installation`.
-* A shard in maintenance gives a 503, through ``QUILT_DB['STATE_EXCEPTION_VIEW']`` when it is set. Point that setting at
-  a view that renders JSON for API clients. See :doc:`middleware`.
+* A shard in maintenance gives a 503, or the response of the view that ``QUILT_DB['STATE_EXCEPTION_VIEW']`` names. Point
+  that setting at a class-based view that renders JSON for API clients and sets its own status. The view runs before
+  ``AuthenticationMiddleware``, so it cannot read ``request.user``. See :doc:`middleware` and :ref:`exception_view`.
 * The plugin is tested with django-oauth-toolkit 3.4 and oauthlib 4.0.
 * A type checker cannot follow the names that DjanQuiltDB serves. Point it at the modules that define them. See
   :doc:`api`.
