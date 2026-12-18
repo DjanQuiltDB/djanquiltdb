@@ -258,9 +258,9 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True, lookup_field=No
         argument decides where it is read: on the primary node when ``True``, the default, and on the active node when
         ``False``.
     :param lookup_field: Name of the field that people find a tenant by, such as its slug, when the mapping field has
-        another value, such as an internal id. ``use_shard_for(lookup=...)``, ``get_shard_for(lookup=...)`` and
-        ``MappingQuerySet.for_lookup()`` read this field. Give it a field that is unique. It is the mapping field when
-        it is not given.
+        another value, such as an internal id. ``use_shard_for(lookup=...)``, ``get_shard_for(lookup=...)``,
+        ``MappingQuerySet.for_lookup()``, the ``-l`` option of the ``shell`` and ``maintenance`` commands, and
+        ``switch_shard()`` read this field, which must be unique. It is the mapping field when it is not given.
 
     :note: Some fields are required to use this model:
 

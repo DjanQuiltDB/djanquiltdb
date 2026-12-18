@@ -96,6 +96,16 @@ Utilities
       take_lock_of_shard_without_waiting, read_lookup_value
 
 
+Shell
+=====
+
+.. currentmodule:: djanquiltdb.shell
+
+The ``shell`` command imports ``switch_shard()`` automatically (see :doc:`/reference/commands`).
+
+.. autofunction:: switch_shard
+
+
 Migration operations
 ====================
 

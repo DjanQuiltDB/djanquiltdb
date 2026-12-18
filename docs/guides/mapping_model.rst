@@ -120,10 +120,10 @@ Code that knows the id keeps using it, and code that only has the slug, such as 
     with use_shard_for(lookup=form.cleaned_data['tenant_slug']):
         user = authenticate(request, username=username, password=password)
 
-``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too, and so does the
-``-l`` option of ``maintenance`` (see :doc:`/operations/maintenance`). Give the lookup field a unique field. Without
-``lookup_field``, the lookup field is the mapping field, so ``use_shard_for(lookup='acme')`` and
-``use_shard_for('acme')`` find the same row.
+``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too, and so do the
+``-l`` option of ``shell`` and ``maintenance`` and ``switch_shard()`` in the shell (see :doc:`/reference/commands` and
+:doc:`/operations/maintenance`). Make the lookup field unique. Without ``lookup_field``, the lookup field is the mapping
+field, so ``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
 
 .. _route_to_primary_db:
 
