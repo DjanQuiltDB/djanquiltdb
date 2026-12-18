@@ -13,6 +13,7 @@ from djanquiltdb.maintenance import (
     release_exclusive_lock_of_shard,
     save_state,
 )
+from djanquiltdb.management.base import read_lookup_value_from_command_line
 from djanquiltdb.utils import (
     acquire_exclusive_lock_of_mapping_value_on_every_node,
     get_mapping_class,
@@ -411,25 +412,30 @@ class Command(BaseCommand):
     def get_mapping_objects(self, mapping_values, lookup_values):
         """
         Returns the mapping objects of ``mapping_values``, or of ``lookup_values`` when they are given, read on the
-        primary node, where the command saves them. Raises CommandError for a value that no mapping object has, also
-        when its field cannot read it, such as a slug for a UUIDField.
+        primary node, where the command saves them. Raises CommandError for a lookup value that cannot be read, as
+        ``lookup_value_from_command_line()`` reads it, and for a value that no mapping object has, also when its field
+        cannot read it, such as a slug for a UUIDField.
         """
         mapping_model = get_mapping_class()
         queryset = mapping_model.objects.using(get_primary_db_alias())
 
         if lookup_values:
-            values, kind, read = lookup_values, 'lookup', queryset.for_lookup
+            kind = 'lookup'
+            values_by_text = {text: read_lookup_value_from_command_line(mapping_model, text) for text in lookup_values}
+            read = queryset.for_lookup
         else:
-            values, kind, read = mapping_values, 'mapping', queryset.for_target
+            kind = 'mapping'
+            values_by_text = {text: text for text in mapping_values}
+            read = queryset.for_target
 
         mapping_objects = []
         unknown_values = []
 
-        for value in values:
+        for text, value in values_by_text.items():
             try:
                 mapping_objects.append(read(value))
             except (mapping_model.DoesNotExist, ValidationError, ValueError):
-                unknown_values.append(value)
+                unknown_values.append(text)
 
         if unknown_values:
             raise CommandError(
@@ -493,16 +499,26 @@ class Command(BaseCommand):
     @staticmethod
     def name_of_mapping_object(mapping_object):
         """
-        Returns the name of ``mapping_object`` in the output: its lookup value in quotes, followed by its mapping value
-        in parentheses when the lookup field is another field than the mapping field.
+        Returns the name of ``mapping_object`` in the output: the lookup value that --lookup reads, in quotes, followed
+        by its mapping value in parentheses when the lookup field is another field than the mapping field. The lookup
+        value has the values of the lookup fields, separated by commas, without the last ones that have their default,
+        such as 'acme' or 'acme,True'.
         """
         mapping_value = mapping_value_of(mapping_object)
         mapping_model = type(mapping_object)
 
-        if mapping_model.lookup_field == mapping_model.mapping_field:
+        if mapping_model.lookup_field == (mapping_model.mapping_field,):
             return f"'{mapping_value}'"
 
-        return "'{}' ({})".format(mapping_object.serializable_value(mapping_model.lookup_field), mapping_value)
+        field_names = list(mapping_model.lookup_field)
+        values = [mapping_object.serializable_value(field_name) for field_name in field_names]
+        defaults = mapping_model.lookup_defaults
+
+        while field_names and field_names[-1] in defaults and values[-1] == defaults[field_names[-1]]:
+            field_names.pop()
+            values.pop()
+
+        return "'{}' ({})".format(','.join(str(value) for value in values), mapping_value)
 
     def read_record(self):
         """

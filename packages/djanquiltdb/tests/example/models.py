@@ -42,16 +42,32 @@ class Shard(BaseShard):
         app_label = 'example'
 
 
+def slug_of_its_own():
+    """
+    Returns a slug that no other organization has, for the mapping objects that tests create without a slug.
+    """
+    return 'organization-{}'.format(uuid.uuid4().hex)
+
+
 # mapping table
 @mirrored_model()
-@shard_mapping_model(mapping_field='organization_id', lookup_field='slug')
+@shard_mapping_model(
+    mapping_field='organization_id', lookup_field=('slug', 'is_sandbox'), lookup_defaults={'is_sandbox': False}
+)
 class OrganizationShard(models.Model):
     shard = models.ForeignKey('example.Shard', on_delete=models.CASCADE)
     organization_id = models.PositiveSmallIntegerField(unique=True)
     state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
-    slug = models.SlugField()
+    slug = models.SlugField(default=slug_of_its_own)
+    # A live and a sandbox organization may have the same slug.
+    is_sandbox = models.BooleanField(default=False)
 
     objects = MappingQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['slug', 'is_sandbox'], name='unique_organization_slug_per_environment')
+        ]
 
 
 class SuperTypeManager(models.Manager):

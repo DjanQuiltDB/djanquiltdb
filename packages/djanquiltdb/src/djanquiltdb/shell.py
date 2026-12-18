@@ -120,7 +120,8 @@ def leave_shell_shard():
 def switch_shard(lookup=None, *, shard=None, mapping=None, ignore_maintenance=False):
     """
     Moves the shell to the shard of ``lookup``, a lookup value such as a slug, of ``shard``, a shard alias, or of
-    ``mapping``, a mapping value. Without any of them, it moves the shell out of its shard, to the public schema.
+    ``mapping``, a mapping value. Without any of them, it moves the shell out of its shard, to the public schema. When
+    the lookup field has several fields, ``lookup`` is a tuple or a dict, as ``use_shard_for(lookup=...)`` takes it.
 
     The shell leaves the shard that it was in first, and releases its locks, so that it holds the locks of one shard
     at a time. A value that matches nothing raises the DoesNotExist of its model, and a shard or mapping object in
@@ -134,6 +135,7 @@ def switch_shard(lookup=None, *, shard=None, mapping=None, ignore_maintenance=Fa
         .. code-block:: python
 
             switch_shard('acme')  # The shard of the tenant whose lookup value is acme
+            switch_shard(('acme', True))  # With the lookup field ('slug', 'is_sandbox'): the sandbox tenant acme
             switch_shard(shard='north')  # The shard whose alias is north
             switch_shard(mapping=17)  # The shard of the mapping value 17
             switch_shard()  # The public schema

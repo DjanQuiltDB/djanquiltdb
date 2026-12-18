@@ -10,6 +10,7 @@ from django.utils import timezone
 from djanquiltdb import State
 from djanquiltdb.apps import make_shard_aware_from_db
 from djanquiltdb.decorators import shard_aware_from_db
+from djanquiltdb.models import lookup_value_by_field, lookup_value_from_command_line
 from djanquiltdb.options import ShardOptions
 from djanquiltdb.postgresql_backend.base import ShardDatabaseWrapper
 from djanquiltdb.utils import create_schema_on_node, create_template_schema, get_shard_class, use_shard
@@ -279,21 +280,47 @@ class MappingQuerySetTestCase(ShardingTestCase):
 
         self.acme = OrganizationShard.objects.create(organization_id=1, shard=self.shard, slug='acme')
         self.globex = OrganizationShard.objects.create(organization_id=2, shard=self.shard, slug='globex')
+        self.sandbox_globex = OrganizationShard.objects.create(
+            organization_id=3, shard=self.shard, slug='globex', is_sandbox=True
+        )
 
     def test_for_lookup_reads_the_lookup_field(self):
         """
-        Case: Call for_lookup('globex') on the mapping model, whose lookup field is slug.
-        Expected: The mapping object whose slug is globex.
+        Case: Call for_lookup('acme') on the mapping model, whose lookup field is slug and is_sandbox, with the default
+              False for is_sandbox.
+        Expected: The mapping object whose slug is acme.
         """
-        self.assertEqual(OrganizationShard.objects.for_lookup('globex'), self.globex)
+        self.assertEqual(OrganizationShard.objects.for_lookup('acme'), self.acme)
+
+    def test_for_lookup_of_a_slug_that_a_live_and_a_sandbox_organization_share(self):
+        """
+        Case: Call for_lookup() for the slug globex, which a live and a sandbox organization have, in each form that a
+              lookup value takes.
+        Expected: The live organization when is_sandbox is not given or False, and the sandbox organization when it is
+                  True.
+        """
+        for lookup_value, expected in (
+            ('globex', self.globex),
+            (('globex',), self.globex),
+            (('globex', True), self.sandbox_globex),
+            (['globex', False], self.globex),
+            ({'slug': 'globex'}, self.globex),
+            ({'slug': 'globex', 'is_sandbox': True}, self.sandbox_globex),
+        ):
+            with self.subTest(lookup_value=lookup_value):
+                self.assertEqual(OrganizationShard.objects.for_lookup(lookup_value), expected)
 
     def test_for_lookup_of_a_value_that_no_mapping_object_has(self):
         """
-        Case: Call for_lookup('initech'), a slug that no mapping object has.
-        Expected: DoesNotExist of the mapping model.
+        Case: Call for_lookup('initech'), a slug that no mapping object has, and for_lookup(('acme', True)), whose
+              slug only a live organization has.
+        Expected: DoesNotExist of the mapping model for both.
         """
         with self.assertRaises(OrganizationShard.DoesNotExist):
             OrganizationShard.objects.for_lookup('initech')
+
+        with self.assertRaises(OrganizationShard.DoesNotExist):
+            OrganizationShard.objects.for_lookup(('acme', True))
 
     def test_for_lookup_reads_the_mapping_field_when_the_model_has_no_lookup_field(self):
         """
@@ -301,8 +328,120 @@ class MappingQuerySetTestCase(ShardingTestCase):
               decorator is not given a lookup field.
         Expected: The mapping object whose mapping value is 2.
         """
-        with mock.patch.object(OrganizationShard, 'lookup_field', 'organization_id'):
+        with (
+            mock.patch.object(OrganizationShard, 'lookup_field', ('organization_id',)),
+            mock.patch.object(OrganizationShard, 'lookup_defaults', {}),
+        ):
             self.assertEqual(OrganizationShard.objects.for_lookup(2), self.globex)
+
+
+class LookupValueByFieldTestCase(SimpleTestCase):
+    """
+    The lookup field of the mapping model of the test project is slug and is_sandbox, with the default False for
+    is_sandbox.
+    """
+
+    def test_each_form_of_a_lookup_value(self):
+        """
+        Case: Call lookup_value_by_field() with a bare value, a tuple, a list and a dict.
+        Expected: The dict of field name to value, with is_sandbox False when it is not given.
+        """
+        for lookup_value, expected in (
+            ('acme', {'slug': 'acme', 'is_sandbox': False}),
+            (('acme',), {'slug': 'acme', 'is_sandbox': False}),
+            (('acme', True), {'slug': 'acme', 'is_sandbox': True}),
+            (['acme', True], {'slug': 'acme', 'is_sandbox': True}),
+            ({'slug': 'acme'}, {'slug': 'acme', 'is_sandbox': False}),
+            ({'is_sandbox': True, 'slug': 'acme'}, {'slug': 'acme', 'is_sandbox': True}),
+        ):
+            with self.subTest(lookup_value=lookup_value):
+                self.assertEqual(lookup_value_by_field(OrganizationShard, lookup_value), expected)
+
+    def test_a_lookup_value_without_a_value_for_a_field_without_a_default(self):
+        """
+        Case: Call lookup_value_by_field() with {'is_sandbox': True} and with (), which give no slug.
+        Expected: ValueError that names slug.
+        """
+        for lookup_value in ({'is_sandbox': True}, ()):
+            with self.subTest(lookup_value=lookup_value):
+                with self.assertRaisesMessage(ValueError, "has no value for the lookup field 'slug'"):
+                    lookup_value_by_field(OrganizationShard, lookup_value)
+
+    def test_a_lookup_value_with_more_parts_than_the_lookup_field_has_fields(self):
+        """
+        Case: Call lookup_value_by_field() with ('acme', True, 'eu').
+        Expected: ValueError that names the fields of the lookup field.
+        """
+        with self.assertRaisesMessage(
+            ValueError,
+            "The lookup value ('acme', True, 'eu') has 3 parts, and the lookup field has 2 fields (slug, is_sandbox).",
+        ):
+            lookup_value_by_field(OrganizationShard, ('acme', True, 'eu'))
+
+    def test_a_lookup_value_that_names_a_field_that_is_not_a_lookup_field(self):
+        """
+        Case: Call lookup_value_by_field() with {'slug': 'acme', 'state': 'A'}.
+        Expected: ValueError that names state.
+        """
+        with self.assertRaisesMessage(ValueError, "names 'state', which is not a lookup field"):
+            lookup_value_by_field(OrganizationShard, {'slug': 'acme', 'state': 'A'})
+
+
+class LookupValueFromCommandLineTestCase(SimpleTestCase):
+    """
+    The lookup field of the mapping model of the test project is slug and is_sandbox, with the default False for
+    is_sandbox.
+    """
+
+    def test_parts_by_position_and_by_name(self):
+        """
+        Case: Call lookup_value_from_command_line() with parts by position, by name, and both.
+        Expected: The dict of field name to value, each part converted by its field, and is_sandbox False when it is
+                  not given.
+        """
+        for text, expected in (
+            ('acme', {'slug': 'acme', 'is_sandbox': False}),
+            ('acme,True', {'slug': 'acme', 'is_sandbox': True}),
+            ('acme,0', {'slug': 'acme', 'is_sandbox': False}),
+            ('acme,is_sandbox=1', {'slug': 'acme', 'is_sandbox': True}),
+            ('slug=acme', {'slug': 'acme', 'is_sandbox': False}),
+            ('is_sandbox=True,slug=acme', {'slug': 'acme', 'is_sandbox': True}),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(lookup_value_from_command_line(OrganizationShard, text), expected)
+
+    def test_parts_that_cannot_be_read(self):
+        """
+        Case: Call lookup_value_from_command_line() with a part by position after a part by name, a field given twice,
+              more parts than the lookup field has fields, no slug, and a value that is not a boolean for is_sandbox.
+        Expected: ValueError with the reason for each.
+        """
+        for text, reason in (
+            ('slug=acme,True', "The part 'True' comes after a part by name"),
+            ('acme,slug=globex', "The lookup field 'slug' is given more than once"),
+            (
+                'acme,True,eu',
+                "The lookup value 'acme,True,eu' has 3 parts, and the lookup field has 2 fields (slug, is_sandbox).",
+            ),
+            ('is_sandbox=1', "has no value for the lookup field 'slug'"),
+            ('acme,yes', "'yes' is not a value of the lookup field 'is_sandbox'"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaisesMessage(ValueError, reason):
+                    lookup_value_from_command_line(OrganizationShard, text)
+
+    def test_a_single_lookup_field_takes_the_whole_text(self):
+        """
+        Case: Call lookup_value_from_command_line() with 'acme,is_sandbox=1' while the lookup field is slug only.
+        Expected: The slug is the whole text, because a single lookup field has no parts to split.
+        """
+        with (
+            mock.patch.object(OrganizationShard, 'lookup_field', ('slug',)),
+            mock.patch.object(OrganizationShard, 'lookup_defaults', {}),
+        ):
+            self.assertEqual(
+                lookup_value_from_command_line(OrganizationShard, 'acme,is_sandbox=1'), {'slug': 'acme,is_sandbox=1'}
+            )
 
 
 class MirroredModelTestCase(ShardingTestCase):

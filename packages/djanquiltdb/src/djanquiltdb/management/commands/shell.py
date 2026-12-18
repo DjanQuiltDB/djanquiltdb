@@ -2,6 +2,7 @@ from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.core.management import CommandError
 from django.core.management.commands.shell import Command as ShellCommand
 
+from djanquiltdb.management.base import read_lookup_value_from_command_line
 from djanquiltdb.shell import (
     acknowledges_the_risks_of_ignoring_maintenance,
     build_shell_context,
@@ -60,8 +61,11 @@ class Command(ShellCommand):
         if (mapping_value is not None or lookup_value is not None) and not get_mapping_class():
             raise CommandError("--mapping and --lookup need a mapping model, and QUILT_DB has no 'MAPPING_MODEL'.")
 
+        lookup = (
+            None if lookup_value is None else read_lookup_value_from_command_line(get_mapping_class(), lookup_value)
+        )
         try:
-            context = self.build_context(shard_alias, mapping_value, lookup_value, ignore_maintenance)
+            context = self.build_context(shard_alias, mapping_value, lookup_value, lookup, ignore_maintenance)
 
             if (
                 context is not None
@@ -80,15 +84,16 @@ class Command(ShellCommand):
             leave_shell_shard()
 
     @staticmethod
-    def build_context(shard_alias, mapping_value, lookup_value, ignore_maintenance):
+    def build_context(shard_alias, mapping_value, lookup_value, lookup, ignore_maintenance):
         """
         Returns the context of the shard that the options name, or None when they name none, as
-        ``build_shell_context()`` builds it. Raises CommandError for a value that matches nothing, also when its field
-        cannot read it, such as a slug for a UUIDField.
+        ``build_shell_context()`` builds it. ``lookup_value`` is the text of --lookup, and ``lookup`` the lookup value
+        that it gives. Raises CommandError for a value that matches nothing, also when its field cannot read it, such as
+        a slug for a UUIDField.
         """
         try:
             return build_shell_context(
-                lookup_value, shard=shard_alias, mapping=mapping_value, ignore_maintenance=ignore_maintenance
+                lookup, shard=shard_alias, mapping=mapping_value, ignore_maintenance=ignore_maintenance
             )
         except (ObjectDoesNotExist, ValidationError, ValueError):
             if shard_alias is not None:

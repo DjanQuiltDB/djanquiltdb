@@ -31,7 +31,7 @@ Decorators
 
 .. automodule:: djanquiltdb.decorators
     :members:
-    :exclude-members: class_method_use_shard, override_sharding_setting
+    :exclude-members: class_method_use_shard, configured_lookup_field_names, override_sharding_setting
 
 
 Models

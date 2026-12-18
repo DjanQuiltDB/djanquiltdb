@@ -15,6 +15,20 @@ from djanquiltdb.utils import (
 )
 
 
+def read_lookup_value_from_command_line(mapping_model, text):
+    """
+    Returns the lookup value of the command-line option ``text``, as ``lookup_value_from_command_line()`` reads it.
+    Raises CommandError with the reason when the text cannot be read.
+    """
+    # The database backend imports this module, which can be before the models of djanquiltdb can be imported.
+    from djanquiltdb.models import lookup_value_from_command_line
+
+    try:
+        return lookup_value_from_command_line(mapping_model, text)
+    except ValueError as error:
+        raise CommandError(f"The lookup value '{text}' cannot be read: {error}")
+
+
 def shard_table_exists(node_name=DEFAULT_DB_ALIAS):
     """
     Returns whether the public schema of the node has the table of the Shard model.

@@ -79,14 +79,31 @@ such as the slug of a tenant (see :ref:`lookup_field`)::
     python manage.py shell -m 17
     python manage.py shell -l acme
 
-Without one of them, the shell is in no shard, as Django's ``shell`` is. ``-c`` runs a command in the shard instead of
-an interactive shell, as it does for Django's ``shell``::
+.. _lookup_values_on_the_command_line:
+
+When the lookup field has several fields, ``-l`` takes a value for each of them, separated by commas: in the order of
+the lookup fields, or by name after the values by position. A value by name starts with the name of its field and
+``=``. A field with a default in ``lookup_defaults`` may be left out. Each value is converted by its field, so a
+boolean is ``True`` or ``False``, or ``1`` or ``0``. With the lookup field ``('tenant_slug', 'is_sandbox')`` and the
+default ``False`` for ``is_sandbox``::
+
+    python manage.py shell -l acme  # The live tenant acme
+    python manage.py shell -l acme,True  # The sandbox tenant acme
+    python manage.py shell -l acme,is_sandbox=1  # The sandbox tenant acme
+    python manage.py shell -l tenant_slug=acme,is_sandbox=True  # The sandbox tenant acme
+
+A value of a lookup field with several fields cannot contain a comma. A single lookup field takes the whole text of
+``-l``, commas included. ``maintenance -l`` reads its values in the same way.
+
+Without ``-s``, ``-m`` or ``-l``, the shell is in no shard, as Django's ``shell`` is. ``-c`` runs a command in the
+shard instead of an interactive shell, as it does for Django's ``shell``::
 
     python manage.py shell -l acme -c "print(User.objects.count())"
 
 The shell imports ``switch_shard()`` automatically, next to the models, to move the shell to another shard::
 
     >>> switch_shard('acme')  # The shard of the lookup value acme
+    >>> switch_shard(('acme', True))  # The shard of the sandbox tenant acme, with the lookup field above
     >>> switch_shard(shard='north')  # The shard whose alias is north
     >>> switch_shard(mapping=17)  # The shard of the mapping value 17
     >>> switch_shard()  # The public schema

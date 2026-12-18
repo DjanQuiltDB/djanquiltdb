@@ -472,6 +472,45 @@ class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
 
         self.assertIn("Mapping object of 'initech' (3) is active.", output)
 
+    def test_on_lookup_of_a_slug_that_a_live_and_a_sandbox_organization_share(self):
+        """
+        Case: Add a sandbox organization with the slug acme on beta, and run `maintenance on -l acme,True`, then
+              `maintenance off`, and `maintenance on -l slug=acme,is_sandbox=1` on a new record.
+        Expected: Each time, only the sandbox organization goes into maintenance, and the live acme stays active. The
+                  output names the sandbox organization as 'acme,True', which -l reads back.
+        """
+        sandbox_acme = OrganizationShard.objects.create(
+            shard=self.beta, organization_id=6, slug='acme', is_sandbox=True, state=State.ACTIVE
+        )
+
+        output = self.maintenance('on', '-l', 'acme,True')
+
+        self.assertIn("Mapping object of 'acme,True' (6) is in maintenance.", output)
+        self.assertEqual(self.states()[6], State.MAINTENANCE)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+        self.maintenance('off')
+        self.record_path.unlink(missing_ok=True)
+        self.maintenance('on', '-l', 'slug=acme,is_sandbox=1')
+
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [sandbox_acme.id]})
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+    def test_on_refuses_a_lookup_value_that_cannot_be_read(self):
+        """
+        Case: Run `maintenance on -l acme,yes`, whose second part is not a boolean for is_sandbox.
+        Expected: CommandError that names the value and the reason, and nothing changes.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(
+            CommandError, "The lookup value 'acme,yes' cannot be read: 'yes' is not a value of the lookup field"
+        ):
+            self.maintenance('on', '-l', 'acme,yes')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
     def test_on_whole_shard_puts_the_shard_of_each_named_mapping_object_into_maintenance(self):
         """
         Case: Run `maintenance on --lookup acme --whole-shard`.

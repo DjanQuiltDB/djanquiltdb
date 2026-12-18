@@ -122,8 +122,51 @@ Code that knows the id keeps using it, and code that only has the slug, such as 
 
 ``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too, and so do the
 ``-l`` option of ``shell`` and ``maintenance`` and ``switch_shard()`` in the shell (see :doc:`/reference/commands` and
-:doc:`/operations/maintenance`). Make the lookup field unique. Without ``lookup_field``, the lookup field is the mapping
-field, so ``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
+:doc:`/operations/maintenance`). Without ``lookup_field``, the lookup field is the mapping field, so
+``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
+
+A lookup field can also be several fields that find a tenant together. For example, a live tenant and a sandbox tenant
+may have the same slug, so the slug finds a tenant together with the environment of the tenant. Name the fields as a
+tuple, and give the fields that a lookup may leave out a default in ``lookup_defaults``::
+
+    @mirrored_model()
+    @shard_mapping_model(
+        mapping_field='tenant_id',
+        lookup_field=('tenant_slug', 'is_sandbox'),
+        lookup_defaults={'is_sandbox': False},
+    )
+    class TenantShard(models.Model):
+        shard = models.ForeignKey('myapp.Shard', on_delete=models.CASCADE)
+        tenant_id = models.UUIDField(unique=True)
+        tenant_slug = models.SlugField()
+        is_sandbox = models.BooleanField(default=False)
+        state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+        objects = MappingQuerySet.as_manager()
+
+        class Meta:
+            app_label = 'myapp'
+            constraints = [
+                models.UniqueConstraint(fields=['tenant_slug', 'is_sandbox'], name='unique_slug_per_environment'),
+            ]
+
+A lookup value then works like the arguments of a function whose parameters are the lookup fields. Give the values in
+the order of the lookup fields as a tuple, by field name as a dict, or the value of the first field on its own. A field
+that a lookup value leaves out takes its default::
+
+    use_shard_for(lookup='acme')  # The live tenant acme
+    use_shard_for(lookup=('acme',))  # The live tenant acme
+    use_shard_for(lookup=('acme', True))  # The sandbox tenant acme
+    use_shard_for(lookup={'tenant_slug': 'acme', 'is_sandbox': True})  # The sandbox tenant acme
+
+The fields with a default come after the fields without one, as the parameters of a Python function do, so the values
+of a tuple are never ambiguous. ``lookup_defaults`` is separate from the defaults of the model fields: the default of a
+model field is the value of a new row, and the default of a lookup field is the tenant that a lookup finds when it
+leaves the field out.
+
+The lookup fields must be unique together: one of them is unique, or a ``unique_together`` entry or a
+``UniqueConstraint`` without a condition covers some of them. The system check ``djanquiltdb.E012`` reports lookup
+fields that are not unique together (see :doc:`/reference/checks`).
 
 .. _route_to_primary_db:
 

@@ -510,11 +510,19 @@ _MAPPING_FIELD_NOT_UNIQUE_HINT = (
 )
 
 
+_LOOKUP_FIELDS_NOT_UNIQUE_HINT = (
+    'use_shard_for(lookup=...) and get_shard_for(lookup=...) read one row of the mapping table for a lookup value, so '
+    'two rows with the same lookup value make them fail. Declare one of the fields with unique=True, or add a '
+    'UniqueConstraint on the fields, or on some of them.'
+)
+
+
 @checks.register(checks.Tags.models)
 def check_mapping_and_lookup_fields_are_unique(app_configs, **kwargs):
     """
-    Reports the mapping model when its mapping field is not unique. When ``app_configs`` is given, the mapping model is
-    only checked when it is a model of one of those apps.
+    Reports the mapping model when its mapping field is not unique, and when its lookup fields, if they are other fields
+    than the mapping field, are not unique together. When ``app_configs`` is given, the mapping model is only checked
+    when it is a model of one of those apps.
     """
     mapping_model = get_mapping_class()
 
@@ -524,19 +532,38 @@ def check_mapping_and_lookup_fields_are_unique(app_configs, **kwargs):
     if app_configs is not None and mapping_model._meta.app_label not in {config.label for config in app_configs}:
         return []
 
-    if fields_are_unique_together(mapping_model, [mapping_model.mapping_field]):
-        return []
+    messages = []
+    mapping_field = mapping_model.mapping_field
+    lookup_field_names = getattr(mapping_model, 'lookup_field', (mapping_field,))
 
-    return [
-        checks.Error(
-            "The mapping field '{}' of the mapping model {} is not unique.".format(
-                mapping_model.mapping_field, mapping_model._meta.label
-            ),
-            hint=_MAPPING_FIELD_NOT_UNIQUE_HINT,
-            obj=mapping_model,
-            id='djanquiltdb.E011',
+    if not fields_are_unique_together(mapping_model, [mapping_field]):
+        messages.append(
+            checks.Error(
+                "The mapping field '{}' of the mapping model {} is not unique.".format(
+                    mapping_field, mapping_model._meta.label
+                ),
+                hint=_MAPPING_FIELD_NOT_UNIQUE_HINT,
+                obj=mapping_model,
+                id='djanquiltdb.E011',
+            )
         )
-    ]
+
+    if tuple(lookup_field_names) != (mapping_field,) and not fields_are_unique_together(
+        mapping_model, lookup_field_names
+    ):
+        messages.append(
+            checks.Error(
+                'The lookup field {} of the mapping model {} is not unique.'.format(
+                    ', '.join("'{}'".format(field_name) for field_name in lookup_field_names),
+                    mapping_model._meta.label,
+                ),
+                hint=_LOOKUP_FIELDS_NOT_UNIQUE_HINT,
+                obj=mapping_model,
+                id='djanquiltdb.E012',
+            )
+        )
+
+    return messages
 
 
 _NOT_ASYNC_SAFE_HINT = (
