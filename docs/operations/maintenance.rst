@@ -103,7 +103,9 @@ if the record lists them. Needs a mapping model.
 ~~~~~~~~~~~~~~~~~~~~
 One or more values of the lookup field of the mapping model, such as slugs (see :ref:`lookup_field`). Otherwise the
 same as ``--mapping``. Without a lookup field, the lookup field is the mapping field, and ``--lookup`` is the same as
-``--mapping``.
+``--mapping``. When the lookup field has several fields, each value has a part for each field, separated by commas,
+such as ``acme,True`` or ``acme,is_test_tenant=1``, in the order of the fields in the ``lookup_field`` of
+``@shard_mapping_model()`` (see :ref:`lookup_values_on_the_command_line`).
 
 ``-w``, ``--whole-shard``
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -132,8 +134,10 @@ Output
 ------
 The output names a shard by its alias, and a mapping object by its lookup value, followed by its mapping value in
 parentheses when the lookup field is another field than the mapping field, as in
-``Mapping object of 'acme' (17) is in maintenance.`` The line about the lock of a mapping object names the mapping
-value, because the lock is named after the mapping value.
+``Mapping object of 'acme' (17) is in maintenance.`` When the lookup field has several fields, the lookup value has
+their values separated by commas, without the last ones that have their default, as in ``'acme,True' (18)`` for a
+test tenant and ``'acme' (17)`` for a production one. You can pass it to ``--lookup`` as it is. The line about the
+lock of a mapping object names the mapping value, because the lock is named after the mapping value.
 
 Operational notes
 -----------------

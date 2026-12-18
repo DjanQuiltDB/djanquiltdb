@@ -747,7 +747,9 @@ def get_shard_for(target_value=MAPPING_VALUE_NOT_GIVEN, active_only=True, field=
         the shard's state are not active.
     :param field: Name of another field than the mapping field to read ``target_value`` from.
     :param lookup: Value for the lookup field in your mapping table, instead of ``target_value``. The lookup field is
-        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names another.
+        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names others. For several lookup fields,
+        give a tuple in their order, such as ``('acme', True)``, or a dict by field name; a field with a default in
+        ``lookup_defaults`` may be left out.
 
     :returns: Object from the Shard model.
 
@@ -830,7 +832,9 @@ class use_shard_for(use_shard):
 
     :param target_value: Value for mapping_field in your mapping table
     :param lookup: Value for the lookup field in your mapping table, instead of ``target_value``. The lookup field is
-        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names another.
+        the mapping field unless ``@shard_mapping_model(lookup_field=...)`` names others. For several lookup fields,
+        give a tuple in their order, such as ``('acme', True)``, or a dict by field name; a field with a default in
+        ``lookup_defaults`` may be left out.
     :param bool active_only_schemas: True by default. Raises a StateException when the mapping table or the shard
         has a non active state.
     :param bool override_class_method_use_shard: False by default. Skips using use_shard in model methods by default.

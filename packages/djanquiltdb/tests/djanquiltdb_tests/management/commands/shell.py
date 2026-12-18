@@ -10,6 +10,7 @@ from djanquiltdb.router import get_active_connection
 from djanquiltdb.utils import StateException, use_shard_for
 from djanquiltdb_tests import ShardingTransactionTestCase
 from djanquiltdb_tests.shell import ShellShardTestMixin
+from example.models import OrganizationShard
 
 # The connections that record_the_active_connection() saw, in order. The commands that the tests run call it.
 recorded_connections = []
@@ -76,6 +77,33 @@ class ShellCommandTestCase(ShellShardTestMixin, ShardingTransactionTestCase):
         self.shell('--lookup', 'globex')
 
         self.assertEqual(self.recorded_shard_ids(), [self.alpha.id, self.beta.id])
+
+    def test_lookup_of_a_slug_that_a_production_and_a_test_organization_share(self):
+        """
+        Case: Add a test organization with the slug acme on beta, and run `shell -l acme,1 --command ...`,
+              `shell -l acme,is_test_tenant=True --command ...` and `shell -l acme --command ...`.
+        Expected: The first two run in beta, the shard of the test organization, and the last in alpha, the shard of
+                  the production one.
+        """
+        OrganizationShard.objects.create(shard=self.beta, organization_id=4, slug='acme', is_test_tenant=True)
+
+        self.shell('-l', 'acme,1')
+        self.shell('-l', 'acme,is_test_tenant=True')
+        self.shell('-l', 'acme')
+
+        self.assertEqual(self.recorded_shard_ids(), [self.beta.id, self.beta.id, self.alpha.id])
+
+    def test_a_lookup_value_that_cannot_be_read(self):
+        """
+        Case: Run `shell -l acme,yes --command ...`, whose second part is not a boolean for is_test_tenant.
+        Expected: CommandError that names the value and the reason, and the command does not run.
+        """
+        with self.assertRaisesMessage(
+            CommandError, "The lookup value 'acme,yes' cannot be read: 'yes' is not a value of the lookup field"
+        ):
+            self.shell('-l', 'acme,yes')
+
+        self.assertEqual(recorded_connections, [])
 
     def test_the_shell_leaves_its_shard_when_it_ends(self):
         """

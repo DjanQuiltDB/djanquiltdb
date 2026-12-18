@@ -91,7 +91,8 @@ primary key of the instance, or the field that ``to_field`` names on the foreign
 The mapping field must be unique, because ``use_shard_for()`` and ``get_shard_for()`` read one row for a mapping value.
 Declare it with ``unique=True``, make it a ``OneToOneField`` instead of a ``ForeignKey``, or add a ``UniqueConstraint``
 without a condition on it or on an expression of it, such as ``Lower('tenant_slug')``. The system check
-``djanquiltdb.E011`` reports a mapping field that is not unique (see :doc:`/reference/checks`).
+``djanquiltdb.E011`` reports a mapping field that is not unique, and ``djanquiltdb.E013`` a mapping model without the
+``@shard_mapping_model`` decorator (see :doc:`/reference/checks`).
 
 .. _lookup_field:
 
@@ -122,8 +123,78 @@ Code that knows the id keeps using it, and code that only has the slug, such as 
 
 ``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too, and so do the
 ``-l`` option of ``shell`` and ``maintenance`` and ``switch_shard()`` in the shell (see :doc:`/reference/commands` and
-:doc:`/operations/maintenance`). Make the lookup field unique. Without ``lookup_field``, the lookup field is the mapping
-field, so ``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
+:doc:`/operations/maintenance`). Without ``lookup_field``, the lookup field is the mapping field, so
+``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
+
+A lookup field can also be several fields that find a tenant together. For example, a production tenant and a test
+tenant may have the same slug, so the slug finds a tenant together with the environment of the tenant. Name the fields
+as a tuple, and give the fields that a lookup may leave out a default in ``lookup_defaults``::
+
+    @mirrored_model()
+    @shard_mapping_model(
+        mapping_field='tenant_id',
+        lookup_field=('tenant_slug', 'is_test_tenant'),
+        lookup_defaults={'is_test_tenant': False},
+    )
+    class TenantShard(models.Model):
+        shard = models.ForeignKey('myapp.Shard', on_delete=models.CASCADE)
+        tenant_id = models.UUIDField(unique=True)
+        tenant_slug = models.SlugField()
+        is_test_tenant = models.BooleanField(default=False)
+        state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+        objects = MappingQuerySet.as_manager()
+
+        class Meta:
+            app_label = 'myapp'
+            constraints = [
+                models.UniqueConstraint(
+                    fields=['tenant_slug', 'is_test_tenant'], name='unique_slug_per_environment'
+                ),
+            ]
+
+A lookup value then works like the arguments of a function whose parameters are the lookup fields. Give the values in
+the order of the lookup fields as a tuple, by field name as a dict, or the value of the first field on its own. A field
+that a lookup value leaves out takes its default::
+
+    use_shard_for(lookup='acme')  # The production tenant acme
+    use_shard_for(lookup=('acme',))  # The production tenant acme
+    use_shard_for(lookup=('acme', True))  # The test tenant acme
+    use_shard_for(lookup={'tenant_slug': 'acme', 'is_test_tenant': True})  # The test tenant acme
+
+.. attention::
+
+    The order of the fields in ``lookup_field`` matters: a lookup value as a tuple, and the ``-l`` option of certain
+    management commands (e.g. ``maintenance`` and ``shell``), give the values of the fields in that order. The fields
+    with a default come after the fields without one, like the parameters of a Python function do, so the values of a
+    tuple are never ambiguous.
+
+``lookup_defaults`` is separate from the defaults of the model fields: the default of a model field is the value of a
+new row, and the default of a lookup field is the tenant that a lookup finds when it leaves the field out.
+
+The lookup fields must be unique together: one of them is unique, or a ``unique_together`` entry or a
+``UniqueConstraint`` without a condition covers some of them, or expressions of some of them. The system check
+``djanquiltdb.E012`` reports lookup fields that are not unique together (see :doc:`/reference/checks`).
+
+.. _lookup_values_on_the_command_line:
+
+Lookup values on the command line
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``-l`` option of certain management commands (e.g. ``maintenance`` and ``shell``) takes a lookup value as text.
+When the lookup field has several fields, ``-l`` takes a value for each of them, separated by commas. Give the values
+in the order of the lookup fields, or by name after the values by position. A value by name starts with the name of
+its field and ``=``. A field with a default in ``lookup_defaults`` may be left out. Each value is converted by its
+field, so a boolean is ``True`` or ``False``, or ``1`` or ``0``. With the lookup field
+``('tenant_slug', 'is_test_tenant')`` and the default ``False`` for ``is_test_tenant``::
+
+    python manage.py shell -l acme  # The production tenant acme
+    python manage.py shell -l acme,True  # The test tenant acme
+    python manage.py shell -l acme,is_test_tenant=1  # The test tenant acme
+    python manage.py maintenance on -l tenant_slug=acme,is_test_tenant=True --record /var/tmp/acme.json
+
+A value of a lookup field with several fields cannot contain a comma. A single lookup field takes the whole text of
+``-l``, commas included.
 
 .. _route_to_primary_db:
 

@@ -1235,6 +1235,23 @@ class UseShardForTestCase(ShardingTestCase):
             self.assertEqual(env.options.shard_id, self.shard1.id)
             self.assertEqual(env.options.mapping_value, 1)
 
+    def test_use_shard_for_a_lookup_value_of_several_fields(self):
+        """
+        Case: Give the production mapping object of the mapping value 1 the slug acme, add a test mapping object with
+              the mapping value 3 and the same slug, and enter use_shard_for with lookup=('acme', True), and then with
+              lookup={'slug': 'acme'}.
+        Expected: The options have the mapping value 3 of the test mapping object, and then the mapping value 1 of the
+                  production one, because is_test_tenant is False when it is not given.
+        """
+        OrganizationShard.objects.filter(pk=self.org_shard1.pk).update(slug='acme')
+        OrganizationShard.objects.create(organization_id=3, shard=self.shard1, slug='acme', is_test_tenant=True)
+
+        with use_shard_for(lookup=('acme', True)) as env:
+            self.assertEqual(env.options.mapping_value, 3)
+
+        with use_shard_for(lookup={'slug': 'acme'}) as env:
+            self.assertEqual(env.options.mapping_value, 1)
+
     @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.try_to_acquire_shared_advisory_lock')
     @mock.patch('djanquiltdb.postgresql_backend.base.DatabaseWrapper.acquire_advisory_lock_for_each_key')
     def test_use_shard_for_a_lookup_value_takes_the_lock_of_its_mapping_value(
@@ -2690,6 +2707,29 @@ class GetShardForTestCase(ShardingTestCase):
         Case: Use get_shard_for with lookup='test_slug', where slug is the lookup field of the mapping model.
         Expected: The shard of the mapping object whose slug is test_slug.
         """
+        self.assertEqual(get_shard_for(lookup='test_slug'), self.shard1)
+
+    def test_lookup_of_several_fields(self):
+        """
+        Case: Add a test organization with the slug test_slug on another shard, and use get_shard_for with
+              lookup=('test_slug', True), lookup={'slug': 'test_slug', 'is_test_tenant': False} and lookup='test_slug'.
+        Expected: The shard of the test organization for the first, and the shard of the production one for the
+                  others, because is_test_tenant is False when it is not given.
+        """
+        with mock.patch('djanquiltdb.utils.create_schema_on_node'):
+            shard_of_test_organization = Shard.objects.create(
+                alias='test_organization_shard',
+                schema_name='test_organization_schema',
+                node_name='default',
+                state=State.ACTIVE,
+            )
+
+        OrganizationShard.objects.create(
+            organization_id=2, shard=shard_of_test_organization, slug='test_slug', is_test_tenant=True
+        )
+
+        self.assertEqual(get_shard_for(lookup=('test_slug', True)), shard_of_test_organization)
+        self.assertEqual(get_shard_for(lookup={'slug': 'test_slug', 'is_test_tenant': False}), self.shard1)
         self.assertEqual(get_shard_for(lookup='test_slug'), self.shard1)
 
     def test_lookup_of_a_value_that_no_mapping_object_has(self):

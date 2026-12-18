@@ -472,6 +472,59 @@ class MaintenanceCommandTestCase(MaintenanceCommandTestMixin, ShardingTestCase):
 
         self.assertIn("Mapping object of 'initech' (3) is active.", output)
 
+    def test_messages_name_a_mapping_object_by_its_mapping_value_when_the_mapping_field_is_the_lookup_field(self):
+        """
+        Case: Make organization_id, the mapping field, the lookup field of OrganizationShard, and run
+              `maintenance on --mapping 3`, and then `maintenance off`.
+        Expected: Both name the mapping object by its mapping value 3 alone, since the lookup value is the mapping
+                  value.
+        """
+        with mock.patch.object(OrganizationShard, 'lookup_field', ('organization_id',)):
+            output_of_on = self.maintenance('on', '--mapping', '3')
+            output_of_off = self.maintenance('off')
+
+        self.assertIn("Mapping object of '3' is in maintenance.", output_of_on)
+        self.assertIn("Mapping object of '3' is active.", output_of_off)
+
+    def test_on_lookup_of_a_slug_that_a_production_and_a_test_organization_share(self):
+        """
+        Case: Add a test organization with the slug acme on beta, and run `maintenance on -l acme,True`, then
+              `maintenance off`, and `maintenance on -l slug=acme,is_test_tenant=1` on a new record.
+        Expected: Each time, only the test organization goes into maintenance, and the production acme stays active.
+                  The output names the test organization as 'acme,True', which -l reads back.
+        """
+        test_organization_acme = OrganizationShard.objects.create(
+            shard=self.beta, organization_id=6, slug='acme', is_test_tenant=True, state=State.ACTIVE
+        )
+
+        output = self.maintenance('on', '-l', 'acme,True')
+
+        self.assertIn("Mapping object of 'acme,True' (6) is in maintenance.", output)
+        self.assertEqual(self.states()[6], State.MAINTENANCE)
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+        self.maintenance('off')
+        self.record_path.unlink(missing_ok=True)
+        self.maintenance('on', '-l', 'slug=acme,is_test_tenant=1')
+
+        self.assertEqual(self.read_record(), {'shards': [], 'mappings': [test_organization_acme.id]})
+        self.assertEqual(self.states()[1], State.ACTIVE)
+
+    def test_on_refuses_a_lookup_value_that_cannot_be_read(self):
+        """
+        Case: Run `maintenance on -l acme,yes`, whose second part is not a boolean for is_test_tenant.
+        Expected: CommandError that names the value and the reason, and nothing changes.
+        """
+        states = self.states()
+
+        with self.assertRaisesMessage(
+            CommandError, "The lookup value 'acme,yes' cannot be read: 'yes' is not a value of the lookup field"
+        ):
+            self.maintenance('on', '-l', 'acme,yes')
+
+        self.assertEqual(self.states(), states)
+        self.assertFalse(self.record_path.exists())
+
     def test_on_whole_shard_puts_the_shard_of_each_named_mapping_object_into_maintenance(self):
         """
         Case: Run `maintenance on --lookup acme --whole-shard`.

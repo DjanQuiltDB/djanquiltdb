@@ -50,6 +50,13 @@ in ``INSTALLED_APPS``.
                      with ``unique=True``, make it a ``OneToOneField``, or add a ``UniqueConstraint`` without a
                      condition on it or on an expression of it, such as ``Lower('tenant_slug')`` (see
                      :doc:`/guides/mapping_model`).
+``djanquiltdb.E012`` The lookup fields of the mapping model, when ``lookup_field`` names other fields than the mapping
+                     field, are not unique together. ``use_shard_for(lookup=...)`` and ``get_shard_for(lookup=...)``
+                     read one row for a lookup value, so they fail for a value that two rows have. Declare one of the
+                     fields with ``unique=True``, or add a ``UniqueConstraint`` without a condition on the fields, or
+                     on some of them, or on expressions of them (see :ref:`lookup_field`).
+``djanquiltdb.E013`` The model that ``QUILT_DB['MAPPING_MODEL']`` names does not have the ``@shard_mapping_model``
+                     decorator, which gives the model its mapping field. E011 and E012 are not checked for it.
 ==================== ==================================================================================================
 
 See :doc:`/database_objects/triggers` for why the settings of W001 and W002 matter, and for the triggers that E001,
@@ -57,9 +64,9 @@ E002 and W003 report. ``MUTE_PGTRIGGER_COMPATIBILITY_WARNING`` (see :doc:`/refer
 The other checks have no setting of their own: ``SILENCED_SYSTEM_CHECKS`` is the only way to silence them. If you
 keep models on a single node on purpose, silence W004 that way. ``manage.py check <app_label>`` reports E001, E002
 and W003 for the triggers on the models of the apps that it names only, E003 for the Shard model and the mapping model
-and E011 for the mapping model when they are models of those apps, and E004, W004, E005 and E006 for the models of
-those apps. It reports E007, E008, E009, W005 and E010 for the whole project. See :ref:`shard_selector_regex_setting`
-for W005 and E010.
+and E011, E012 and E013 for the mapping model when they are models of those apps, and E004, W004, E005 and E006 for
+the models of those apps. It reports E007, E008, E009, W005 and E010 for the whole project. See
+:ref:`shard_selector_regex_setting` for W005 and E010.
 
 E007, E008 and E009 report async code, which DjanQuiltDB does not support. They do not mean that the code is wrong: async
 code that enters shards only inside ``sync_to_async`` or ``database_sync_to_async`` is safe. Once your async code does

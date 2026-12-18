@@ -79,14 +79,22 @@ such as the slug of a tenant (see :ref:`lookup_field`)::
     python manage.py shell -m 17
     python manage.py shell -l acme
 
-Without one of them, the shell is in no shard, as Django's ``shell`` is. ``-c`` runs a command in the shard instead of
-an interactive shell, as it does for Django's ``shell``::
+With the lookup field ``('tenant_slug', 'is_test_tenant')`` and the default ``False`` for ``is_test_tenant``, ``-l``
+takes the values separated by commas (see :ref:`lookup_values_on_the_command_line`)::
+
+    python manage.py shell -l acme  # The production tenant acme
+    python manage.py shell -l acme,True  # The test tenant acme
+    python manage.py shell -l acme,is_test_tenant=1  # The test tenant acme
+
+Without ``-s``, ``-m`` or ``-l``, the shell is in no shard, as Django's ``shell`` is. ``-c`` runs a command in the
+shard instead of an interactive shell, as it does for Django's ``shell``::
 
     python manage.py shell -l acme -c "print(User.objects.count())"
 
 The shell imports ``switch_shard()`` automatically, next to the models, to move the shell to another shard::
 
     >>> switch_shard('acme')  # The shard of the lookup value acme
+    >>> switch_shard(('acme', True))  # The shard of the test tenant acme, with the lookup field above
     >>> switch_shard(shard='north')  # The shard whose alias is north
     >>> switch_shard(mapping=17)  # The shard of the mapping value 17
     >>> switch_shard()  # The public schema

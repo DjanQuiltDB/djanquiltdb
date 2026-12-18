@@ -14,8 +14,8 @@ from example.models import OrganizationShard, Shard
 class ShellShardTestMixin:
     """
     Creates three shards on the node 'default': alpha and beta, which are active, and gamma, which is in maintenance.
-    The mapping objects acme (1), globex (2) and initech (3) are on alpha, beta and gamma, and are active; slug is the
-    lookup field. Each test leaves the shard of the shell at its end.
+    The mapping objects acme (1), globex (2) and initech (3) are on alpha, beta and gamma, and are active production
+    organizations; slug and is_test_tenant are the lookup field. Each test leaves the shard of the shell at its end.
     """
 
     def setUp(self):
@@ -69,6 +69,21 @@ class SwitchShardTestCase(ShellShardTestMixin, ShardingTransactionTestCase):
         """
         switch_shard('acme')
 
+        self.assertEqual(self.active_shard_id(), self.alpha.id)
+
+    def test_lookup_value_of_several_fields(self):
+        """
+        Case: Add a test organization with the slug acme on beta, and call switch_shard(('acme', True)), then
+              switch_shard({'slug': 'acme'}).
+        Expected: The shell is in beta, the shard of the test organization, and then in alpha, the shard of the
+                  production one, because is_test_tenant is False when it is not given.
+        """
+        OrganizationShard.objects.create(shard=self.beta, organization_id=4, slug='acme', is_test_tenant=True)
+
+        switch_shard(('acme', True))
+        self.assertEqual(self.active_shard_id(), self.beta.id)
+
+        switch_shard({'slug': 'acme'})
         self.assertEqual(self.active_shard_id(), self.alpha.id)
 
     def test_shard_alias(self):
