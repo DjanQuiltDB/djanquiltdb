@@ -70,8 +70,12 @@ has to be given its ``node_name``. For example::
 
 STATE_EXCEPTION_VIEW and CONNECTION_EXCEPTION_VIEW
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-The dotted paths of the views that the exception middleware renders for a shard state error and for a database
-connection error. Without them, the middleware returns a plain 503 response. See :ref:`exception_middleware`.
+These are two separate settings, one for each error that the exception middleware handles. ``STATE_EXCEPTION_VIEW`` is
+the dotted path of the class-based view that the middleware renders for a shard state error (``StateException``), and
+``CONNECTION_EXCEPTION_VIEW`` is that of the view for a database connection error (``OperationalError``). The middleware
+returns the response of the view as it is, with the status that the view sets. For an error whose setting is not set,
+the middleware returns a plain 503 response. See :ref:`exception_middleware`, and :ref:`exception_view` for how the
+middleware calls the views.
 
 SESSION_SHARD_SELECTOR_KEY
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

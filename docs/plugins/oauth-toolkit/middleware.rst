@@ -98,8 +98,9 @@ that it does not know:
       - 403
       - ``access_denied``
     * - A tenant whose shard or mapping row is in maintenance
-      - 503
-      - ``QUILT_DB['STATE_EXCEPTION_VIEW']``
+      - 503, or the status of the view
+      - The response of the view that ``QUILT_DB['STATE_EXCEPTION_VIEW']`` names, when it is set (see
+        :ref:`exception_view`)
 
 The body is JSON with ``error`` and ``error_description``, and a 401 has the ``WWW-Authenticate`` header that oauthlib
 sends.

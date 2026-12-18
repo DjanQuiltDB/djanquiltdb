@@ -7,16 +7,22 @@ Introduction
 
 A shard or a tenant is in maintenance while work is done on it. A new shard starts in maintenance until you activate it
 (see :doc:`/guides/shard_model`), and ``move_shard_to_node`` and ``move_data_to_shard`` put the shards and tenants that
-they move in maintenance until the move ends. While a shard or a tenant is in maintenance, its requests get a 503
-response, or the view that ``STATE_EXCEPTION_VIEW`` names (see :ref:`exception_middleware`), the tasks of the celery
-plugin are retried, and commands such as ``flush`` skip it.
+they move in maintenance until the move ends. Entering a shard or a tenant in maintenance raises ``StateException``:
+its requests get a 503 response, or the response of the view that ``STATE_EXCEPTION_VIEW`` names (see
+:ref:`exception_middleware`), the tasks of the celery plugin are retried, and commands such as ``flush`` skip it.
+
+The move commands also hold exclusive locks of what they move until the move ends. Most requests and tasks of a shard
+or a tenant that is moved wait for these locks, and enter the shard once the move is done. Some get the response of a
+shard in maintenance instead, such as a request that comes in while the command waits for the lock of the shard (see
+:ref:`mapping_model_locks`, :doc:`move_shard_to_node` and :doc:`move_data_to_shard`).
 
 ``maintenance`` gives you the same for a maintenance window of your own, such as an upgrade whose migration rewrites the
 data in the shards (for example, the migration in :ref:`giving_a_mode_to_a_model_that_had_none`), work on a node, or
 any other change during which the tenants have to stay out. It puts shards and tenants into maintenance under the same
 exclusive advisory locks that the move commands take, so that the requests and tasks that are inside a shard finish
-before the window starts. Setting ``state`` by hand skips those locks: a request or task that entered a shard before
-keeps writing after the window has started.
+before the window starts. Unlike the move commands, it releases the locks once the window has started, so every request
+gets the response of a shard in maintenance until ``maintenance off``. Setting ``state`` by hand skips those locks: a
+request or task that entered a shard before keeps writing after the window has started.
 
 ``maintenance on`` writes what it changed to a record file, and ``maintenance off`` ends the window for exactly what the
 record lists. A shard that was in maintenance before ``on``, such as a new shard that is not activated yet, is not

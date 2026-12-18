@@ -29,18 +29,15 @@ The command runs the toolkit's ``clear_expired()`` once in each shard, with the 
 warns when ``REFRESH_TOKEN_EXPIRE_SECONDS`` is not set, as the toolkit's command does.
 
 A shard that is in maintenance is skipped, and its expired tokens are deleted on a later run. The command names each
-shard that it skipped. To also clear the shards that are in maintenance, pass ``--ignore-maintenance``, as you would to
-``flush`` (see :doc:`/reference/commands`)::
+shard that it skipped. To also clear the shards that are in maintenance, pass ``--ignore-maintenance`` (see
+:ref:`ignore_maintenance_option`)::
 
     python manage.py cleartokens --ignore-maintenance
 
 .. warning::
 
-    A new shard is in maintenance until you activate it, and ``move_shard_to_node`` and ``move_data_to_shard`` put a
-    shard in maintenance while they copy its data. With ``--ignore-maintenance``, the command deletes tokens in such a
-    shard while a move is copying or checking them, and the copy then differs from the source. Wait for a running move
-    to finish before you pass the flag. See :ref:`the warning on --ignore-maintenance <ignore_maintenance_warning>`
-    of the core ``flush`` command.
+    With ``--ignore-maintenance``, the command deletes tokens that a running move may be copying, and the copy then
+    differs from the source. Wait for the move to finish first (see :ref:`ignore_maintenance_option`).
 
 A shard in which ``clear_expired()`` fails does not stop the other shards. The command goes on with the next shard, and
 exits with an error that names each shard that failed, once the last shard is done.

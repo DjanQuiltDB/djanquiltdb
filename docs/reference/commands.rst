@@ -1,12 +1,28 @@
-===================
-Management commands
-===================
+=============================
+Management command overrides
+=============================
 
 DjanQuiltDB replaces some of Django's management commands under their own names, so that they run on every node and in
 every schema of the project instead of on one connection, or, for ``shell``, in the shard that you name. This page lists
 them. The commands that DjanQuiltDB adds for shard operations have pages of their own:
 :doc:`/operations/align_shards_with_template`, :doc:`/operations/maintenance`, :doc:`/operations/move_data_to_shard`,
 :doc:`/operations/move_shard_to_node` and :doc:`/operations/purge_shard_data`.
+
+
+createsuperuser
+---------------
+
+The contrib app ``djanquiltdb.contrib.quilt_auth`` replaces ``createsuperuser`` with a command that creates the
+superuser in a shard that you name when your user model is sharded, and on every node when it is mirrored. See
+:doc:`/contrib/authentication`.
+
+
+dumpdata
+--------
+
+``dumpdata`` writes fixtures in which each entry has a ``_schema`` property that names the schema of the entry, so that
+``loaddata`` loads the entry back into that schema. :doc:`/guides/fixtures` describes the property, the special schema
+names and the ``--database`` option.
 
 
 flush
@@ -28,28 +44,21 @@ A shard in maintenance is not flushed. Pass ``--ignore-maintenance`` to flush su
 
     python manage.py flush --ignore-maintenance
 
-.. _ignore_maintenance_warning:
-
 .. warning::
 
-    A new shard is in maintenance until you activate it, and ``move_shard_to_node`` and ``move_data_to_shard`` put a
-    shard in maintenance while they copy its data (see :doc:`/guides/shard_model`). With ``--ignore-maintenance``, a
-    command runs in such a shard while a move is copying, checking or deleting its data, and ``flush`` then destroys
-    the data that the move is about to copy or has just checked. Wait for a running move to finish before you pass the
-    flag. The same applies to every other command that takes ``--ignore-maintenance``, such as the ``cleartokens``
-    command of a plugin.
+    ``flush --ignore-maintenance`` destroys data that a running move may be copying. Wait for the move to finish first
+    (see :ref:`ignore_maintenance_option`).
 
 A shard that cannot be flushed does not stop the other schemas. ``flush`` goes on with the next shard, the public schema
 of the node and the other nodes, and then exits with an error that names each shard that it could not flush and why. A
 shard in maintenance is named in that error too, when ``--ignore-maintenance`` is not passed.
 
 
-sqlflush
+loaddata
 --------
 
-``sqlflush`` prints the SQL that ``flush`` would run, for each schema in the same order. It takes the same
-``--database``, ``--schema-name`` and ``--ignore-maintenance`` options as ``flush``. Like ``flush``, it skips a shard in
-maintenance, prints the SQL of the other schemas, and then exits with an error that names the shards that it skipped.
+``loaddata`` loads each entry of a fixture into the schema that the ``_schema`` property of the entry names.
+:doc:`/guides/fixtures` describes the property, the special schema names and the ``--database`` option.
 
 
 migrate
@@ -59,14 +68,6 @@ migrate
 migration at a time, and it is the only migration command of a sharded project. :doc:`/guides/migrations` describes how
 it plans and applies the migrations, what it does when a migration fails on a schema, and its ``--database`` and
 ``--schema-name`` options.
-
-
-loaddata and dumpdata
----------------------
-
-``loaddata`` loads a fixture into the schema that each entry's ``_schema`` property names, and ``dumpdata`` writes
-fixtures with that property. :doc:`/guides/fixtures` describes the property, the special schema names and the
-``--database`` option.
 
 
 shell
@@ -118,13 +119,18 @@ leaves the shard or ends. ``maintenance`` writes which lock it waits for.
 
 The shell does not enter a shard that is in maintenance, or whose mapping object is in maintenance.
 ``--ignore-maintenance``, and ``switch_shard(..., ignore_maintenance=True)``, enter such a shard too, after a warning
-that you acknowledge by typing ``YES``. No option skips that question. Read the :ref:`warning about
---ignore-maintenance <ignore_maintenance_warning>` first.
+that you acknowledge by typing ``YES``. No option skips that question.
+
+.. warning::
+
+    With ``--ignore-maintenance`` or ``ignore_maintenance=True``, the shell can change data that a running move may be
+    copying. Wait for the move to finish first (see :ref:`ignore_maintenance_option`).
 
 
-createsuperuser
----------------
+sqlflush
+--------
 
-The contrib app ``djanquiltdb.contrib.quilt_auth`` replaces ``createsuperuser`` with a command that creates the
-superuser in a shard that you name when your user model is sharded, and on every node when it is mirrored. See
-:doc:`/contrib/authentication`.
+``sqlflush`` prints the SQL that ``flush`` would run, for each schema in the same order. It takes the same
+``--database``, ``--schema-name`` and ``--ignore-maintenance`` options as ``flush``. Like ``flush``, it skips a shard in
+maintenance, prints the SQL of the other schemas, and then exits with an error that names the shards that it skipped.
+``--ignore-maintenance`` prints the SQL of such a shard too (see :ref:`ignore_maintenance_option`).
