@@ -28,6 +28,13 @@ logger = logging.getLogger(__name__)
 
 
 class ExceptionProcessor(object):
+    """
+    A processor that turns one kind of exception into the response of the exception middleware. When the setting that
+    ``view_setting`` names is set, the response is that of ``View.as_view()(request)`` for the class-based view that
+    the setting names, as the view returns it. The view gets only the request. Otherwise, the response is empty and
+    has ``status_code``.
+    """
+
     exception = NotImplementedError('ExceptionMiddlewareMixin must have `exception` defined on the implementing class')
     view_setting = NotImplementedError(
         'ExceptionMiddlewareMixin must have `view_setting` defined on the implementing class'
@@ -186,8 +193,9 @@ class ExceptionMiddlewareMixin(MiddlewareMixin, ExceptionMiddlewareMixin):  # no
     """
     Turns an unreachable shard into a response instead of a traceback.
 
-    A ``StateException`` or an ``OperationalError`` raised while processing a view becomes a 503, or the view named
-    by the ``STATE_EXCEPTION_VIEW`` and ``CONNECTION_EXCEPTION_VIEW`` settings when either is set.
+    A ``StateException`` or an ``OperationalError`` raised while processing a view becomes a 503, or the response of
+    the class-based view that the ``STATE_EXCEPTION_VIEW`` or ``CONNECTION_EXCEPTION_VIEW`` setting names, with the
+    status that the view sets.
     """
 
     pass
