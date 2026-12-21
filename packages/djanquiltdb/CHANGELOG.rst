@@ -1,3 +1,32 @@
+v 4.8.0 (2026-12-22)
+--------------------
+Deprecated:
+ * The ``maintenance`` command, to be removed in 5.0. Use ``shard_maintenance`` instead.
+
+Added:
+ * The ``shard_maintenance`` command, the new name of ``maintenance``, which other apps are less likely to use for a
+   command of their own.
+ * ``@shard_mapping_model(lookup_field=...)``, one or more fields of the mapping model to find a tenant by, such as its
+   slug, or its slug and environment, when the mapping field has an internal id. ``lookup_defaults`` gives the values
+   of the lookup fields that a lookup may leave out. ``MappingQuerySet.for_lookup()``, ``get_shard_for(lookup=...)``
+   and ``use_shard_for(lookup=...)`` read them.
+ * The system check ``djanquiltdb.E012``, which reports lookup fields that are not unique together.
+ * The system check ``djanquiltdb.E013``, which reports a mapping model without ``@shard_mapping_model``.
+ * The ``shell`` command, which runs Django's shell in the shard that ``-s``/``--shard``, ``-m``/``--mapping`` or
+   ``-l``/``--lookup`` names, and imports ``switch_shard()`` to move the shell to another shard.
+ * The ``-s``, ``-m``, ``-l``/``--lookup`` and ``-w``/``--whole-shard`` options of the ``shard_maintenance`` command.
+
+Altered:
+ * The mapping field must be unique: the system check ``djanquiltdb.E011`` reports a mapping field that is not.
+   Declare it with ``unique=True``, as a ``OneToOneField``, or with a ``UniqueConstraint`` without a condition on it
+   or on an expression of it.
+ * Fixed the ``maintenance`` command raising the ``ValidationError`` or ``ValueError`` of the mapping field for a
+   ``--mapping`` value that the field cannot read, instead of a ``CommandError`` that names the value.
+ * Fixed the ``maintenance`` command raising ``DoesNotExist`` for a shard or mapping object that is deleted while the
+   command waits for its lock, instead of skipping it.
+ * Fixed the ``maintenance`` command counting a mapping object twice when ``--mapping`` names it twice in different
+   spellings, such as ``1`` and ``01``.
+
 v 4.7.3 (2026-12-17)
 --------------------
 Added:
