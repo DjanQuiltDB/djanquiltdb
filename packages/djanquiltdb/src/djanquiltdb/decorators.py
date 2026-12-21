@@ -261,7 +261,7 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True, lookup_field=No
         another value, such as an internal id, or a tuple of names of fields that find a tenant together, such as
         ``('slug', 'is_test_tenant')``. The order of the names is the order in which a lookup value gives the values of
         the fields, as a tuple or on the command line. ``use_shard_for(lookup=...)``, ``get_shard_for(lookup=...)``,
-        ``MappingQuerySet.for_lookup()``, the ``-l`` option of the ``shell`` and ``maintenance`` commands, and
+        ``MappingQuerySet.for_lookup()``, the ``-l`` option of the ``shell`` and ``shard_maintenance`` commands, and
         ``switch_shard()`` read these fields, which must be unique together. It is the mapping field when it is not
         given. The model has it as a tuple of names, also when it is given one name.
     :param lookup_defaults: The values of lookup fields that a lookup value may leave out, by field name, such as

@@ -120,11 +120,11 @@ def lookup_value_by_field(mapping_model, lookup_value):
 def lookup_value_from_command_line(mapping_model, text):
     """
     Returns the lookup value that the command-line option ``text`` gives, as a dict of lookup field name to value, as
-    the ``-l`` option of the ``shell`` and ``maintenance`` commands reads it. A single lookup field takes the whole
-    text. For several lookup fields, the text has a part for each field, separated by commas: in the order of the lookup
-    fields, such as ``acme,True``, or by name, such as ``is_test_tenant=True``, after the parts by position. A part is
-    by name when it starts with the name of a lookup field and ``=``. Each part is converted by its field, and a lookup
-    field that is not given takes its default. Raises ValueError with the reason when the text cannot be read.
+    the ``-l`` option of the ``shell`` and ``shard_maintenance`` commands reads it. A single lookup field takes the
+    whole text. For several lookup fields, the text has a part for each field, separated by commas: in the order of the
+    lookup fields, such as ``acme,True``, or by name, such as ``is_test_tenant=True``, after the parts by position. A
+    part is by name when it starts with the name of a lookup field and ``=``. Each part is converted by its field, and
+    a lookup field that is not given takes its default. Raises ValueError with the reason when the text cannot be read.
     """
     field_names = mapping_model.lookup_field
 

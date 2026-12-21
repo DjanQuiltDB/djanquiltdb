@@ -122,8 +122,9 @@ Code that knows the id keeps using it, and code that only has the slug, such as 
         user = authenticate(request, username=username, password=password)
 
 ``get_shard_for(lookup=...)`` and ``TenantShard.objects.for_lookup(...)`` read the lookup field too, and so do the
-``-l`` option of ``shell`` and ``maintenance`` and ``switch_shard()`` in the shell (see :doc:`/reference/commands` and
-:doc:`/operations/maintenance`). Without ``lookup_field``, the lookup field is the mapping field, so
+``-l`` option of ``shell`` and ``shard_maintenance`` and ``switch_shard()`` in the shell (see
+:doc:`/reference/commands` and :doc:`/operations/shard_maintenance`). Without ``lookup_field``, the lookup field is the
+mapping field, so
 ``use_shard_for(lookup='acme')`` and ``use_shard_for('acme')`` find the same row.
 
 A lookup field can also be several fields that find a tenant together. For example, a production tenant and a test
@@ -165,9 +166,9 @@ that a lookup value leaves out takes its default::
 .. attention::
 
     The order of the fields in ``lookup_field`` matters: a lookup value as a tuple, and the ``-l`` option of certain
-    management commands (e.g. ``maintenance`` and ``shell``), give the values of the fields in that order. The fields
-    with a default come after the fields without one, like the parameters of a Python function do, so the values of a
-    tuple are never ambiguous.
+    management commands (e.g. ``shard_maintenance`` and ``shell``), give the values of the fields in that order. The
+    fields with a default come after the fields without one, like the parameters of a Python function do, so the
+    values of a tuple are never ambiguous.
 
 ``lookup_defaults`` is separate from the defaults of the model fields: the default of a model field is the value of a
 new row, and the default of a lookup field is the tenant that a lookup finds when it leaves the field out.
@@ -181,17 +182,17 @@ The lookup fields must be unique together: one of them is unique, or a ``unique_
 Lookup values on the command line
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-The ``-l`` option of certain management commands (e.g. ``maintenance`` and ``shell``) takes a lookup value as text.
-When the lookup field has several fields, ``-l`` takes a value for each of them, separated by commas. Give the values
-in the order of the lookup fields, or by name after the values by position. A value by name starts with the name of
-its field and ``=``. A field with a default in ``lookup_defaults`` may be left out. Each value is converted by its
-field, so a boolean is ``True`` or ``False``, or ``1`` or ``0``. With the lookup field
+The ``-l`` option of certain management commands (e.g. ``shard_maintenance`` and ``shell``) takes a lookup value as
+text. When the lookup field has several fields, ``-l`` takes a value for each of them, separated by commas. Give the
+values in the order of the lookup fields, or by name after the values by position. A value by name starts with the
+name of its field and ``=``. A field with a default in ``lookup_defaults`` may be left out. Each value is converted by
+its field, so a boolean is ``True`` or ``False``, or ``1`` or ``0``. With the lookup field
 ``('tenant_slug', 'is_test_tenant')`` and the default ``False`` for ``is_test_tenant``::
 
     python manage.py shell -l acme  # The production tenant acme
     python manage.py shell -l acme,True  # The test tenant acme
     python manage.py shell -l acme,is_test_tenant=1  # The test tenant acme
-    python manage.py maintenance on -l tenant_slug=acme,is_test_tenant=True --record /var/tmp/acme.json
+    python manage.py shard_maintenance on -l tenant_slug=acme,is_test_tenant=True --record /var/tmp/acme.json
 
 A value of a lookup field with several fields cannot contain a comma. A single lookup field takes the whole text of
 ``-l``, commas included.

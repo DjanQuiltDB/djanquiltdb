@@ -1,6 +1,6 @@
-===========
-Maintenance
-===========
+=================
+Shard Maintenance
+=================
 
 Introduction
 ============
@@ -16,33 +16,37 @@ or a tenant that is moved wait for these locks, and enter the shard once the mov
 shard in maintenance instead, such as a request that comes in while the command waits for the lock of the shard (see
 :ref:`mapping_model_locks`, :doc:`move_shard_to_node` and :doc:`move_data_to_shard`).
 
-``maintenance`` gives you the same for a maintenance window of your own, such as an upgrade whose migration rewrites the
-data in the shards (for example, the migration in :ref:`giving_a_mode_to_a_model_that_had_none`), work on a node, or
-any other change during which the tenants have to stay out. It puts shards and tenants into maintenance under the same
-exclusive advisory locks that the move commands take, so that the requests and tasks that are inside a shard finish
-before the window starts. Unlike the move commands, it releases the locks once the window has started, so every request
-gets the response of a shard in maintenance until ``maintenance off``. Setting ``state`` by hand skips those locks: a
-request or task that entered a shard before keeps writing after the window has started.
+``shard_maintenance`` gives you the same for a maintenance window of your own, such as an upgrade whose migration
+rewrites the data in the shards (for example, the migration in :ref:`giving_a_mode_to_a_model_that_had_none`), work on
+a node, or any other change during which the tenants have to stay out. It puts shards and tenants into maintenance
+under the same exclusive advisory locks that the move commands take, so that the requests and tasks that are inside a
+shard finish before the window starts. Unlike the move commands, it releases the locks once the window has started, so
+every request gets the response of a shard in maintenance until ``shard_maintenance off``. Setting ``state`` by hand
+skips those locks: a request or task that entered a shard before keeps writing after the window has started.
 
-``maintenance on`` writes what it changed to a record file, and ``maintenance off`` ends the window for exactly what the
-record lists. A shard that was in maintenance before ``on``, such as a new shard that is not activated yet, is not
-recorded, so ``off`` leaves it in maintenance.
+``shard_maintenance on`` writes what it changed to a record file, and ``shard_maintenance off`` ends the window for
+exactly what the record lists. A shard that was in maintenance before ``on``, such as a new shard that is not activated
+yet, is not recorded, so ``off`` leaves it in maintenance.
 
 Command usage
 =============
 
 .. code-block:: console
 
-  manage.py maintenance on --all --record /var/tmp/maintenance.json
-  manage.py maintenance off --record /var/tmp/maintenance.json
+  manage.py shard_maintenance on --all --record /var/tmp/maintenance.json
+  manage.py shard_maintenance off --record /var/tmp/maintenance.json
 
 To put one tenant into maintenance with its shard, name it by its lookup value, such as its slug (see
 :ref:`lookup_field`), and add ``--whole-shard``:
 
 .. code-block:: console
 
-  manage.py maintenance on -l acme -w --record /var/tmp/acme.json
-  manage.py maintenance off --record /var/tmp/acme.json
+  manage.py shard_maintenance on -l acme -w --record /var/tmp/acme.json
+  manage.py shard_maintenance off --record /var/tmp/acme.json
+
+``maintenance`` is a deprecated name of ``shard_maintenance``, and will be removed in DjanQuiltDB 5.0. It writes a
+deprecation warning to stderr, and then does what ``shard_maintenance`` does. Its record files are the same, so
+``shard_maintenance off`` ends a window that ``maintenance on`` started.
 
 Steps
 -----

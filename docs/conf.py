@@ -95,6 +95,8 @@ redirects = {
     'modules/decorators': '../reference/api.html#decorators',
     'modules/utils': '../reference/api.html#utilities',
     'modules/api': '../reference/api.html',
+    # The page of a command is at the path of the deprecated name of the command too.
+    'operations/maintenance': 'shard_maintenance.html',
 }
 
 # The suffix(es) of source filenames.

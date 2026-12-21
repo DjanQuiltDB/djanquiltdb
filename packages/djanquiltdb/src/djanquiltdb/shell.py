@@ -18,9 +18,9 @@ from djanquiltdb.utils import (
 IGNORE_MAINTENANCE_WARNING = (
     'WARNING: you are about to enter a shard regardless of whether it or its mapping object is in maintenance. A shard '
     'is in maintenance while move_shard_to_node or move_data_to_shard copies, checks or deletes its data, and while '
-    'the maintenance command keeps its tenants out. What you write in such a shard can be lost when a move deletes '
-    'the data that it copied, or can change data that a move has already checked. Make sure that no move is running '
-    'on this shard.'
+    'the shard_maintenance command keeps its tenants out. What you write in such a shard can be lost when a move '
+    'deletes the data that it copied, or can change data that a move has already checked. Make sure that no move is '
+    'running on this shard.'
 )
 
 LEFT_SHARD_WITHOUT_ENTERING_WARNING = (
@@ -134,7 +134,7 @@ def switch_shard(lookup=None, *, shard=None, mapping=None, ignore_maintenance=Fa
     maintenance raises StateException. The shell then stays where it is. It raises RuntimeError while a use_shard or
     use_shard_for context of your own is entered, and the shell stays where it is too: leave that context first.
 
-    A move command or ``maintenance on`` can take the lock of the shard after this function reads that the shard
+    A move command or ``shard_maintenance on`` can take the lock of the shard after this function reads that the shard
     is active, and before the shell enters it. Entering the shard then raises StateException after the shell has left
     the shard that it was in, so the shell is in no shard: its queries run on the public schema. This function then
     prints a warning that says so before it raises the error.

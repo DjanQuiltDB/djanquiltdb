@@ -5,8 +5,8 @@ Management command overrides
 DjanQuiltDB replaces some of Django's management commands under their own names, so that they run on every node and in
 every schema of the project instead of on one connection, or, for ``shell``, in the shard that you name. This page lists
 them. The commands that DjanQuiltDB adds for shard operations have pages of their own:
-:doc:`/operations/align_shards_with_template`, :doc:`/operations/maintenance`, :doc:`/operations/move_data_to_shard`,
-:doc:`/operations/move_shard_to_node` and :doc:`/operations/purge_shard_data`.
+:doc:`/operations/align_shards_with_template`, :doc:`/operations/move_data_to_shard`,
+:doc:`/operations/move_shard_to_node`, :doc:`/operations/purge_shard_data` and :doc:`/operations/shard_maintenance`.
 
 
 createsuperuser
@@ -108,14 +108,14 @@ context first.
 
 .. warning::
 
-    A move command or ``maintenance on`` can take the lock of the shard after ``switch_shard()`` reads that the
+    A move command or ``shard_maintenance on`` can take the lock of the shard after ``switch_shard()`` reads that the
     shard is active, and before the shell enters it. ``switch_shard()`` then raises ``StateException`` after the shell
     has left the shard that it was in, so the shell is in no shard and its queries run on the public schema. The shell
     prints a warning that says so. Call ``switch_shard()`` again to enter a shard.
 
 While the shell is in a shard, it holds the shared locks of the shard, as ``use_shard()`` and ``use_shard_for()`` do
-(see :ref:`mapping_model_locks`). ``maintenance on`` and the move commands wait for them, so they wait until the shell
-leaves the shard or ends. ``maintenance`` writes which lock it waits for.
+(see :ref:`mapping_model_locks`). ``shard_maintenance on`` and the move commands wait for them, so they wait until the
+shell leaves the shard or ends. ``shard_maintenance`` writes which lock it waits for.
 
 The shell does not enter a shard that is in maintenance, or whose mapping object is in maintenance.
 ``--ignore-maintenance``, and ``switch_shard(..., ignore_maintenance=True)``, enter such a shard too, after a warning

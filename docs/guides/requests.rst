@@ -62,7 +62,7 @@ So, for each view:
   GET, answers a POST with 405. Override ``dispatch()`` to answer every method.
 * Word the page of ``STATE_EXCEPTION_VIEW`` so that it fits every reason that the view is called for. The view gets
   only the request, and not the exception or the arguments of the URL, so it cannot tell a shard or a tenant in
-  maintenance from a shard that a move command holds (see :doc:`/operations/maintenance`). With
+  maintenance from a shard that a move command holds (see :doc:`/operations/shard_maintenance`). With
   ``BaseUseShardMiddleware`` or ``BaseUseShardForMiddleware``, it also answers a request whose shard id or mapping value
   no longer exists. ``UseShardMiddleware`` and ``UseShardForMiddleware`` serve such a request without a shard instead.
 * Make it work without the rest of the middleware. When the shard of the request cannot be entered, the shard middleware
