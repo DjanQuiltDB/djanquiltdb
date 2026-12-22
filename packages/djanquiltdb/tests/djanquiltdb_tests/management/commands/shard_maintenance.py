@@ -12,6 +12,7 @@ from django.db import connections
 from django.test import override_settings
 
 from djanquiltdb.maintenance import acquire_exclusive_lock_of_shard, release_exclusive_lock_of_shard
+from djanquiltdb.management.commands.shard_maintenance import Command
 from djanquiltdb.models import MappingQuerySet
 from djanquiltdb.postgresql_backend.base import DatabaseWrapper
 from djanquiltdb.postgresql_backend.utils import LockCursorWrapperMixin
@@ -690,6 +691,104 @@ class ShardMaintenanceCommandTestCase(ShardMaintenanceCommandTestMixin, Sharding
         self.assertIn(f'mappings id {self.mapping_1.id}, which no longer exists', output)
         self.assertEqual(self.states()['alpha'], State.ACTIVE)
         self.assertFalse(self.record_path.exists())
+
+    def acquire_exclusive_lock_and_delete(self, acquire_exclusive_lock, row):
+        """
+        Returns a replacement of ``acquire_exclusive_lock`` that takes the lock, and deletes ``row`` the first time that
+        it is called, as another process does while the command waits for the lock.
+        """
+        calls = []
+
+        def take_lock_while_the_row_is_deleted(*args, **kwargs):
+            acquire_exclusive_lock(*args, **kwargs)
+
+            if not calls:
+                type(row).objects.filter(pk=row.pk).delete()
+
+            calls.append(args)
+
+        return take_lock_while_the_row_is_deleted
+
+    def test_on_skips_a_mapping_object_that_is_deleted_while_the_command_waits_for_its_lock(self):
+        """
+        Case: Run `shard_maintenance on --all`, while another process deletes the mapping object of 1 as the command
+              takes its lock.
+        Expected: The output reports that the mapping object of 1 no longer exists. The command goes on: alpha, beta
+                  and the mapping objects of 3 and 4 are in maintenance, and the record lists them but not the mapping
+                  object of 1. No exclusive advisory lock is held afterwards.
+        """
+        with mock.patch(
+            'djanquiltdb.management.commands.shard_maintenance.acquire_exclusive_lock_of_mapping_value_on_every_node',
+            side_effect=self.acquire_exclusive_lock_and_delete(
+                acquire_exclusive_lock_of_mapping_value_on_every_node, self.mapping_1
+            ),
+        ):
+            output = self.shard_maintenance('on', '--all')
+
+        self.assertIn("Mapping object of 'acme' (1) no longer exists; it is skipped.", output)
+        self.assertEqual(self.states()['alpha'], State.MAINTENANCE)
+        self.assertEqual(self.states()['beta'], State.MAINTENANCE)
+        self.assertEqual(self.states()[3], State.MAINTENANCE)
+        self.assertEqual(self.states()[4], State.MAINTENANCE)
+        self.assertEqual(
+            self.read_record(),
+            {'shards': [self.alpha.id, self.beta.id], 'mappings': [self.mapping_3.id, self.mapping_4.id]},
+        )
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def test_on_skips_a_shard_that_is_deleted_while_the_command_waits_for_its_lock(self):
+        """
+        Case: Run `shard_maintenance on --shard alpha beta`, while another process deletes alpha, with its mapping
+              objects, as the command takes the lock of alpha.
+        Expected: The output reports that alpha no longer exists. The command goes on with beta, which is in
+                  maintenance with its mapping object of 3, and the record lists those two only. No exclusive advisory
+                  lock is held afterwards.
+        """
+        with mock.patch(
+            'djanquiltdb.management.commands.shard_maintenance.acquire_exclusive_lock_of_shard',
+            side_effect=self.acquire_exclusive_lock_and_delete(acquire_exclusive_lock_of_shard, self.alpha),
+        ):
+            output = self.shard_maintenance('on', '--shard', 'alpha', 'beta')
+
+        self.assertIn("Shard 'alpha' no longer exists; it is skipped.", output)
+        self.assertEqual(self.states()['beta'], State.MAINTENANCE)
+        self.assertEqual(self.states()[3], State.MAINTENANCE)
+        self.assertEqual(self.read_record(), {'shards': [self.beta.id], 'mappings': [self.mapping_3.id]})
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def test_the_lock_of_a_shard_that_the_registry_no_longer_has_is_not_taken(self):
+        """
+        Case: Delete alpha, then take its lock as the command takes the lock of a shard.
+        Expected: False, and no exclusive advisory lock is held.
+        """
+        Shard.objects.filter(pk=self.alpha.pk).delete()
+
+        self.assertFalse(Command.acquire_exclusive_lock_of_shard_on_current_node(self.alpha))
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
+
+    def test_off_skips_and_forgets_a_recorded_mapping_object_that_is_deleted_while_the_command_waits_for_its_lock(
+        self,
+    ):
+        """
+        Case: Run `shard_maintenance on -m 1 3`, then `shard_maintenance off`, while another process deletes the mapping
+              object of 1 as off takes its lock.
+        Expected: The output reports that the mapping object of 1 no longer exists. The mapping object of 3 is active
+                  again, and the record file is gone, because it lists nothing any more.
+        """
+        self.shard_maintenance('on', '-m', '1', '3')
+
+        with mock.patch(
+            'djanquiltdb.management.commands.shard_maintenance.acquire_exclusive_lock_of_mapping_value_on_every_node',
+            side_effect=self.acquire_exclusive_lock_and_delete(
+                acquire_exclusive_lock_of_mapping_value_on_every_node, self.mapping_1
+            ),
+        ):
+            output = self.shard_maintenance('off')
+
+        self.assertIn("Mapping object of 'acme' (1) no longer exists; it is skipped.", output)
+        self.assertEqual(self.states()[3], State.ACTIVE)
+        self.assertFalse(self.record_path.exists())
+        self.assertEqual(self.count_exclusive_advisory_locks(), 0)
 
     def test_on_records_a_row_before_it_puts_the_row_into_maintenance(self):
         """

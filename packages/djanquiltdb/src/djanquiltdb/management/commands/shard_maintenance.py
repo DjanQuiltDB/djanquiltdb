@@ -303,12 +303,14 @@ class Command(BaseCommand):
         """
         if shard is not None:
             self.print_lock(f"shard '{shard.alias}'")
-            self.acquire_exclusive_lock_of_shard_on_current_node(shard)
 
-            try:
-                self.switch_row(shard, 'shards', f"Shard '{shard.alias}'", state)
-            finally:
-                release_exclusive_lock_of_shard(shard)
+            if self.acquire_exclusive_lock_of_shard_on_current_node(shard):
+                try:
+                    self.switch_row(shard, 'shards', f"Shard '{shard.alias}'", state)
+                finally:
+                    release_exclusive_lock_of_shard(shard)
+            else:
+                self.skip_row_that_no_longer_exists(shard, 'shards', f"Shard '{shard.alias}'")
 
         for mapping_object in mapping_objects:
             mapping_value = mapping_value_of(mapping_object)
@@ -328,19 +330,29 @@ class Command(BaseCommand):
     @staticmethod
     def acquire_exclusive_lock_of_shard_on_current_node(shard):
         """
-        Takes the exclusive lock of ``shard`` on the node that the shard registry names for it now, and waits for it.
-        ``move_shard_to_node`` can move the shard to another node while the command waits for the lock: the lock is
-        then released, and taken again on the new node, where ``use_shard()`` takes the shared lock of the shard.
+        Takes the exclusive lock of ``shard`` on the node that the shard registry names for it now, waits for it, and
+        returns True. ``move_shard_to_node`` can move the shard to another node while the command waits for the lock:
+        the lock is then released, and taken again on the new node, where ``use_shard()`` takes the shared lock of the
+        shard. Returns False, without the lock, when the registry no longer has the shard, also when it is deleted while
+        the command waits for the lock.
         """
-        shard.refresh_from_db(fields=['node_name'])
+        try:
+            shard.refresh_from_db(fields=['node_name'])
+        except type(shard).DoesNotExist:
+            return False
 
         while True:
             locked_node_name = shard.node_name
             acquire_exclusive_lock_of_shard(shard)
-            shard.refresh_from_db(fields=['node_name'])
+
+            try:
+                shard.refresh_from_db(fields=['node_name'])
+            except type(shard).DoesNotExist:
+                release_exclusive_lock_of_shard(shard, node_name=locked_node_name)
+                return False
 
             if shard.node_name == locked_node_name:
-                return
+                return True
 
             release_exclusive_lock_of_shard(shard, node_name=locked_node_name)
 
@@ -352,9 +364,17 @@ class Command(BaseCommand):
         Into maintenance, the record lists the row before its state is saved, and out of maintenance, the record lists
         it until its state is saved. When the command stops in between, the record lists a row that is active, which
         ``off`` reports and removes, but never a row in maintenance that ``off`` would leave there.
+
+        A row that is deleted while the command waits for its lock is skipped, as ``skip_row_that_no_longer_exists()``
+        describes.
         """
         # The state is read again now that the lock is held: it may have changed while the command waited.
-        row.refresh_from_db(fields=['state'])
+        try:
+            row.refresh_from_db(fields=['state'])
+        except type(row).DoesNotExist:
+            self.skip_row_that_no_longer_exists(row, kind, name)
+            return
+
         key = record_key(row.pk)
 
         if state == State.MAINTENANCE:
@@ -373,6 +393,18 @@ class Command(BaseCommand):
             else:
                 self.print(f'{name} is no longer in maintenance; it is left alone.')
 
+            self.record[kind].remove(key)
+            self.write_record()
+
+    def skip_row_that_no_longer_exists(self, row, kind, name):
+        """
+        Reports that ``row``, a shard or a mapping object, no longer exists, and removes it from the record when the
+        record lists it under ``kind``, so that the command goes on with the next row.
+        """
+        self.print(f'{name} no longer exists; it is skipped.')
+        key = record_key(row.pk)
+
+        if key in self.record[kind]:
             self.record[kind].remove(key)
             self.write_record()
 
