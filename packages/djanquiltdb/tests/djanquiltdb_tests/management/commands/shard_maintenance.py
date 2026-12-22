@@ -692,6 +692,33 @@ class ShardMaintenanceCommandTestCase(ShardMaintenanceCommandTestMixin, Sharding
         self.assertEqual(self.states()['alpha'], State.ACTIVE)
         self.assertFalse(self.record_path.exists())
 
+    def test_on_puts_a_mapping_object_that_is_named_twice_into_maintenance_once(self):
+        """
+        Case: Run `shard_maintenance on -m 1 01` and `shard_maintenance on -l acme acme,False`, which each name the
+              mapping object of 1 in two spellings.
+        Expected: Each puts the mapping object of 1 into maintenance and records it once, and neither writes that it is
+                  in maintenance already.
+        """
+        for args in (['-m', '1', '01'], ['-l', 'acme', 'acme,False']):
+            with self.subTest(args=args):
+                output = self.shard_maintenance('on', *args)
+
+                self.assertNotIn('in maintenance already', output)
+                self.assertEqual(self.read_record(), {'shards': [], 'mappings': [self.mapping_1.id]})
+                self.assertEqual(self.states()[1], State.MAINTENANCE)
+
+                self.shard_maintenance('off')
+
+    def test_on_asks_to_confirm_a_mapping_object_that_is_named_twice_once(self):
+        """
+        Case: Run `shard_maintenance on -l acme acme,False` without --noinput, which names the mapping object of 1 in
+              two spellings, decline the whole shard and confirm.
+        Expected: The confirmation counts one mapping object.
+        """
+        questions = self.shard_maintenance_with_answers('on', '-l', 'acme', 'acme,False', answers=['no', 'yes'])
+
+        self.assertIn('and 1 other mapping object(s)', questions[1])
+
     def acquire_exclusive_lock_and_delete(self, acquire_exclusive_lock, row):
         """
         Returns a replacement of ``acquire_exclusive_lock`` that takes the lock, and deletes ``row`` the first time that

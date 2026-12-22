@@ -444,7 +444,8 @@ class Command(BaseCommand):
     def get_mapping_objects(self, mapping_values, lookup_values):
         """
         Returns the mapping objects of ``mapping_values``, or of ``lookup_values`` when they are given, read on the
-        primary node, where the command saves them. Raises CommandError for a lookup value that cannot be read, as
+        primary node, where the command saves them. Each mapping object is returned once, also when two values name it,
+        such as ``1`` and ``01``. Raises CommandError for a lookup value that cannot be read, as
         ``lookup_value_from_command_line()`` reads it, and for a value that no mapping object has, also when its field
         cannot read it, such as a slug for a UUIDField.
         """
@@ -460,21 +461,23 @@ class Command(BaseCommand):
             values_by_text = {text: text for text in mapping_values}
             read = queryset.for_target
 
-        mapping_objects = []
+        mapping_objects_by_key = {}
         unknown_values = []
 
         for text, value in values_by_text.items():
             try:
-                mapping_objects.append(read(value))
+                mapping_object = read(value)
             except (mapping_model.DoesNotExist, ValidationError, ValueError):
                 unknown_values.append(text)
+            else:
+                mapping_objects_by_key.setdefault(mapping_object.pk, mapping_object)
 
         if unknown_values:
             raise CommandError(
                 'No mapping object has the {} value {}.'.format(kind, ', '.join(f"'{v}'" for v in unknown_values))
             )
 
-        return mapping_objects
+        return list(mapping_objects_by_key.values())
 
     def get_shards_of(self, mapping_objects):
         """
