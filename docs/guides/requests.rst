@@ -14,8 +14,8 @@ The ``UseShardMiddleware`` will enable a ``use_shard`` context manager in ``proc
    :alt: DjanQuiltDB request flow
    :align: center
 
-Since it inherits ``ExceptionMiddlewareMixin`` it will return a 503 response if the shard required is in a non-active
-state.
+Since it inherits ``ExceptionMiddlewareMixin``, it returns a 503 response, or the response of the view that
+``STATE_EXCEPTION_VIEW`` names, when the shard of the request is not active (see :ref:`exception_middleware`).
 
 
 .. _exception_middleware:
@@ -24,10 +24,10 @@ Handling unavailable shards
 ---------------------------
 
 The ``djanquiltdb.middleware.ExceptionMiddlewareMixin`` class allows you to deal with exceptions raised by accessing
-unavailable shards. It is not required, but recommended to add it to the middleware settings.
+unavailable shards. It is not required, but recommended to add to the middleware settings.
 
 The middleware returns a 503 response when a shard availability error or a database connection error pops up during
-view processing. You can also tell it to render a specific view instead. To do that set ``STATE_EXCEPTION_VIEW``
+view processing. You can also tell it to render a specific view instead. To do that, set ``STATE_EXCEPTION_VIEW``
 (for shard state errors) and/or ``CONNECTION_EXCEPTION_VIEW`` (for connection errors) in the ``QUILT_DB`` setting to
 a view of your choice e.g.::
 
@@ -42,6 +42,48 @@ a view of your choice e.g.::
         'STATE_EXCEPTION_VIEW': 'myapp.views.ShardExceptionView',
         'CONNECTION_EXCEPTION_VIEW': 'myapp.views.ConnectionExceptionView',
     }
+
+.. _exception_view:
+
+Writing an exception view
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The middleware handles two errors, and each has a setting of its own. For a ``StateException``, such as for a shard in
+maintenance, it calls the view that ``STATE_EXCEPTION_VIEW`` names. For an ``OperationalError``, such as for a database
+connection that fails, it calls the view that ``CONNECTION_EXCEPTION_VIEW`` names. They are two separate views, so set
+each setting that you need: an error whose setting is not set gets an empty 503 response, also when the other setting
+is set. The middleware calls each view as ``View.as_view()(request)``, and returns the response of the view as it is.
+So, for each view:
+
+* Make it a class-based view. A function view raises ``AttributeError``.
+* Set the status of the response yourself, such as 503. The middleware does not change the response, so a page that
+  ``render()`` returns has the status 200.
+* Answer every HTTP method. The view gets the request with its own method, so a ``TemplateView``, which only answers
+  GET, answers a POST with 405. Override ``dispatch()`` to answer every method.
+* Word the page of ``STATE_EXCEPTION_VIEW`` so that it fits every reason that the view is called for. The view gets
+  only the request, and not the exception or the arguments of the URL, so it cannot tell a shard or a tenant in
+  maintenance from a shard that a move command holds (see :doc:`/operations/shard_maintenance`). With
+  ``BaseUseShardMiddleware`` or ``BaseUseShardForMiddleware``, it also answers a request whose shard id or mapping value
+  no longer exists. ``UseShardMiddleware`` and ``UseShardForMiddleware`` serve such a request without a shard instead.
+* Make it work without the rest of the middleware. When the shard of the request cannot be entered, the shard middleware
+  calls the view from its ``process_request()``, before the middleware that comes after it in ``MIDDLEWARE``.
+  ``AuthenticationMiddleware`` has not set ``request.user`` yet, ``LocaleMiddleware`` has not activated the language of
+  the user, so the page is in ``LANGUAGE_CODE``, and ``MessageMiddleware`` has not set up messages. Django's own
+  context processors work without them, but a context processor or a template tag of your own that reads
+  ``request.user`` raises ``AttributeError``. When a view of your project raises the exception, the view is called after
+  all middleware has run. No shard is active in either case, so do not read sharded models.
+
+For example, a view that renders its template without the request, so that no context processor runs::
+
+    # views.py
+    from django.http import HttpResponse
+    from django.template.loader import render_to_string
+    from django.views import View
+
+
+    class ShardExceptionView(View):
+        def dispatch(self, request, *args, **kwargs):
+            return HttpResponse(render_to_string('shard_unavailable.html'), status=503)
 
 .. _use_shard_middleware:
 

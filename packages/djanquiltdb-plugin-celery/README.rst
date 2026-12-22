@@ -43,23 +43,11 @@ djanquiltdb-plugin-celery
 
 `DjanQuiltDB <https://github.com/djanquiltdb/djanquiltdb>`_ shards a database across schemas and nodes. This library
 provides `Celery <https://docs.celeryq.dev/>`_ tasks that run in the shard that they are sent to, and that are retried
-while that shard is in maintenance::
-
-    from djanquiltdb.decorators.celery import shared_task_for_shard
-
-
-    @shared_task_for_shard
-    def send_invoice(invoice_id):
-        Invoice.objects.get(pk=invoice_id).send()
-
-
-    send_invoice.for_shard(shard).delay(invoice_id=12)
-    send_invoice.delay(invoice_id=12, tenant_slug='acme')
-
-The ``shared_task_for_*`` decorators create a shared task, as ``celery.shared_task()`` does. The ``task_for_*`` methods
-of a ``QuiltCelery`` app create a task of that app, as ``app.task()`` does. Set up the app as `Celery's documentation
-for Django <https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html>`_ describes, with ``QuiltCelery``
-in place of ``Celery``::
+while that shard is in maintenance. Set up the Celery app as `Celery's documentation for Django
+<https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html>`_ describes, with ``QuiltCelery`` in place of
+``Celery``. The ``task_for_*`` methods of the app create a task of the app, as ``app.task()`` does, and the
+``shared_task_for_*`` decorators of ``djanquiltdb.decorators.celery`` create the same task as a shared task, as
+``celery.shared_task()`` does::
 
     # myproject/celery.py
     from djanquiltdb.base.celery import QuiltCelery
@@ -69,21 +57,40 @@ in place of ``Celery``::
     app.autodiscover_tasks()
 
     # myapp/tasks.py
+    from djanquiltdb.decorators.celery import shared_task_for_shard
     from myproject.celery import app
 
 
+    # A task of the app:
     @app.task_for_shard
-    def send_reminder(invoice_id):
-        Invoice.objects.get(pk=invoice_id).send_reminder()
+    def send_invoice(invoice_id):
+        Invoice.objects.get(pk=invoice_id).send()
 
-A task that is decorated with ``shared_task_for_node`` runs in the public schema of the node that its ``node_name``
-identifies. A task that is decorated with ``shared_task_for_active_shard`` runs in the shard that is active where the
-task is sent. A task that is decorated with ``shared_task_for_every_shard`` runs once in every active shard when it is
-sent without a shard::
+
+    # The same task, shared:
+    @shared_task_for_shard
+    def send_invoice(invoice_id):
+        Invoice.objects.get(pk=invoice_id).send()
+
+
+    send_invoice.for_shard(shard).delay(invoice_id=12)
+    send_invoice.delay(invoice_id=12, tenant_slug='acme')
+
+A task of ``app.task_for_node`` or ``shared_task_for_node`` runs in the public schema of the node that its
+``node_name`` identifies. A task of ``app.task_for_active_shard`` or ``shared_task_for_active_shard`` runs in the shard
+that is active where the task is sent. A task of ``app.task_for_every_shard`` or ``shared_task_for_every_shard`` runs
+once in every active shard when it is sent without a shard::
 
     from djanquiltdb.decorators.celery import shared_task_for_every_shard
 
 
+    # A task of the app:
+    @app.task_for_every_shard(queue='fanout', spread=(0, 300))
+    def clean_up_drafts():
+        Draft.objects.filter(updated_at__lt=a_month_ago()).delete()
+
+
+    # The same task, shared:
     @shared_task_for_every_shard(queue='fanout', spread=(0, 300))
     def clean_up_drafts():
         Draft.objects.filter(updated_at__lt=a_month_ago()).delete()

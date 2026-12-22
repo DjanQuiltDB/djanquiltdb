@@ -283,6 +283,8 @@ def shared_task_for_shard(func=None, *, inherit_active_shard=False, lock=None, *
             send_invoice.for_shard(shard).delay(invoice_id=12)
             send_invoice.delay_for_shard(shard, invoice_id=12)  # the same
             send_invoice.delay(invoice_id=12, tenant_slug='acme')
+
+    .. Keep this text in sync with the docstring of QuiltCelery.task_for_shard in celery_app.py.
     """
     return task_decorator_or_task(attributes_of_shard_task(inherit_active_shard, lock), func, options)
 
@@ -309,6 +311,8 @@ def shared_task_for_node(func=None, **options):
 
             refresh_exchange_rates.for_node('other').delay()
             refresh_exchange_rates.delay(node_name='other')  # the same
+
+    .. Keep this text in sync with the docstring of QuiltCelery.task_for_node in celery_app.py.
     """
     return task_decorator_or_task({'runs_in': 'node'}, func, options)
 
@@ -335,6 +339,8 @@ def shared_task_for_active_shard(func=None, **options):
             with use_shard(shard):
                 recount_invoices.delay()  # runs in shard
                 recount_invoices.delay_for_shard(other_shard)  # runs in other_shard
+
+    .. Keep this text in sync with the docstring of QuiltCelery.task_for_active_shard in celery_app.py.
     """
     return shared_task_for_shard(func, inherit_active_shard=True, **options)
 
@@ -373,6 +379,8 @@ def shared_task_for_every_shard(func=None, *, queue=None, spread=None, include_m
 
 
             clean_up_drafts.delay()  # runs once in every active shard
+
+    .. Keep this text in sync with the docstring of QuiltCelery.task_for_every_shard in celery_app.py.
     """
     task_attributes = attributes_of_every_shard_task(queue, spread, include_maintenance, lock)
 
@@ -398,6 +406,8 @@ def shared_task_for_every_node(func=None, *, queue=None, spread=None, **options)
             @shared_task_for_every_node
             def refresh_exchange_rates():
                 ExchangeRate.objects.refresh()
+
+    .. Keep this text in sync with the docstring of QuiltCelery.task_for_every_node in celery_app.py.
     """
     return task_decorator_or_task(attributes_of_every_node_task(queue, spread), func, options)
 

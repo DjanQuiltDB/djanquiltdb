@@ -1,3 +1,9 @@
+v 1.2.1 (2026-12-22)
+--------------------
+Altered:
+ * The messages of ``TaskShardError`` and ``TaskNodeError`` that point at the other kind of task name the
+   ``task_for_*`` method of the Celery app next to the ``shared_task_for_*`` decorator.
+
 v 1.2.0 (2026-11-12)
 --------------------
 Added:

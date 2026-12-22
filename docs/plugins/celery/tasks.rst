@@ -2,22 +2,26 @@
 Running tasks in a shard or on a node
 =====================================
 
-The plugin's decorators turn a function into a Celery task that runs in one shard, with ``shared_task_for_shard``, or in
-the public schema of one node, with ``shared_task_for_node``. That shard or schema is the *target* of the task.
+The ``task_for_*`` methods of a :class:`~djanquiltdb.base.celery.QuiltCelery` app and the ``shared_task_for_*``
+decorators turn a function into a Celery task that runs in one shard, with ``app.task_for_shard`` or
+``shared_task_for_shard``, or in the public schema of one node, with ``app.task_for_node`` or ``shared_task_for_node``.
+That shard or schema is the *target* of the task.
 
 
-Shared tasks and tasks of one Celery app
+Tasks of the Celery app and shared tasks
 ----------------------------------------
 
-Celery creates a task in two ways: ``celery.shared_task()`` creates a shared task, and ``app.task()`` creates a task of
-the app ``app``. Celery's documentation describes both in `How do I import the task decorator?
+Celery creates a task in two ways: ``app.task()`` creates a task of the app ``app``, and ``celery.shared_task()``
+creates a shared task. Celery's documentation describes both in `How do I import the task decorator?
 <https://docs.celeryq.dev/en/stable/userguide/tasks.html#how-do-i-import-the-task-decorator>`__ and `Using the
 @shared_task decorator
 <https://docs.celeryq.dev/en/stable/django/first-steps-with-django.html#using-the-shared-task-decorator>`__, and the
 options of ``app.task()`` in its `API reference
-<https://docs.celeryq.dev/en/stable/reference/celery.html#celery.Celery.task>`__. The plugin follows both. The ``shared_task_for_*`` decorators create a shared task, and the
-``task_for_*`` methods of a :class:`~djanquiltdb.base.celery.QuiltCelery` app create a task of that app, see
-:doc:`installation`. The target of the task works the same for both:
+<https://docs.celeryq.dev/en/stable/reference/celery.html#celery.Celery.task>`__. The plugin follows both. The
+``task_for_*`` methods of a ``QuiltCelery`` app create a task of that app (see :doc:`installation`), and the
+``shared_task_for_*`` decorators create a shared task. For each method, a decorator whose name starts with ``shared_``
+takes the same options, and the target of the task works the same for both. The examples on these pages show both. The
+text names the methods, and what it says holds for the decorators too:
 
 .. code-block:: python
 
@@ -25,14 +29,16 @@ options of ``app.task()`` in its `API reference
     from myproject.celery import app
 
 
-    @shared_task_for_shard
+    # A task of the app:
+    @app.task_for_shard
     def send_invoice(invoice_id):
         Invoice.objects.get(pk=invoice_id).send()
 
 
-    @app.task_for_shard
-    def send_reminder(invoice_id):
-        Invoice.objects.get(pk=invoice_id).send_reminder()
+    # The same task, shared:
+    @shared_task_for_shard
+    def send_invoice(invoice_id):
+        Invoice.objects.get(pk=invoice_id).send()
 
 The two differ in the Celery app that a task belongs to:
 
@@ -56,17 +62,25 @@ and for a task that only its own app may register.
 Sending a task to a shard
 -------------------------
 
-``shared_task_for_shard`` runs a task in a shard. ``for_shard()`` takes the shard separately from the arguments of the
-task: a shard, its primary key, or a mapping value that is passed as the keyword argument for a mapping value. It
-returns an object with the methods of a task that send it: ``delay()``, ``apply_async()``, ``delay_on_commit()``,
-``apply_async_on_commit()``, ``s()``, ``si()`` and ``signature()``. Each of these methods takes the same arguments as
-the method of the task.
+``app.task_for_shard`` and ``shared_task_for_shard`` run a task in a shard. ``for_shard()`` takes the shard separately
+from the arguments of the task: a shard, its primary key, or a mapping value that is passed as the keyword argument for
+a mapping value. It returns an object with the methods of a task that send it: ``delay()``, ``apply_async()``,
+``delay_on_commit()``, ``apply_async_on_commit()``, ``s()``, ``si()`` and ``signature()``. Each of these methods takes
+the same arguments as the method of the task.
 
 .. code-block:: python
 
     from djanquiltdb.decorators.celery import shared_task_for_shard
+    from myproject.celery import app
 
 
+    # A task of the app:
+    @app.task_for_shard
+    def send_invoice(invoice_id):
+        Invoice.objects.get(pk=invoice_id).send()
+
+
+    # The same task, shared:
     @shared_task_for_shard
     def send_invoice(invoice_id):
         Invoice.objects.get(pk=invoice_id).send()
@@ -98,7 +112,7 @@ The keyword arguments of the task can identify the shard too:
     send_invoice.delay(invoice_id=12, tenant_slug='acme')
 
 A keyword argument whose value is None does not identify a shard. ``node_name`` is an ordinary keyword argument for a
-task of ``shared_task_for_shard``, and does not identify its target.
+task of ``task_for_shard``, and does not identify its target.
 
 A function that declares ``shard_id`` or the keyword argument for a mapping value can also receive it by position, as
 any argument of a function can be passed, so ``send_invoice_of_tenant(tenant_slug, invoice_id)`` is sent as
@@ -107,9 +121,10 @@ any argument of a function can be passed, so ``send_invoice_of_tenant(tenant_slu
 
 Sending the task without a shard, or with two shards, raises ``TaskShardError`` at the call, before anything is
 published. A task that is sent through ``for_shard()`` and has a shard in its arguments as well has two shards. When the
-keyword arguments have a ``node_name``, the message of the error points at ``shared_task_for_node``. The decorator takes
-the options of ``celery.shared_task()``, such as ``name``, ``queue`` and ``bind``. A function that is decorated with
-``bind=True`` receives the task as its first argument, as with Celery's own decorator.
+keyword arguments have a ``node_name``, the message of the error points at ``task_for_node``. The method takes the
+options of ``app.task()``, and the decorator those of ``celery.shared_task()``, such as ``name``, ``queue`` and
+``bind``. A function that is decorated with ``bind=True`` receives the task as its first argument, as with Celery's own
+decorators.
 
 Calling the task as a function, as ``send_invoice(invoice_id=12, tenant_slug='acme')``, runs the function in the shard of
 its keyword arguments too, without sending a message.
@@ -132,6 +147,13 @@ its parameter:
 
 .. code-block:: python
 
+    # A task of the app:
+    @app.task_for_shard
+    def rebuild_search_index(shard_id):
+        SearchIndex.rebuild(shard_id)
+
+
+    # The same task, shared:
     @shared_task_for_shard
     def rebuild_search_index(shard_id):
         SearchIndex.rebuild(shard_id)
@@ -143,16 +165,24 @@ its parameter:
 Sending a task to a node
 ------------------------
 
-``shared_task_for_node`` runs a task in the public schema of a node: the node that ``for_node()`` is given, or the node
-that the ``node_name`` keyword argument identifies. ``delay_for_node()``, ``apply_async_for_node()``,
-``delay_on_commit_for_node()`` and ``apply_async_on_commit_for_node()`` take the name of the node as their first
-argument:
+``app.task_for_node`` and ``shared_task_for_node`` run a task in the public schema of a node: the node that
+``for_node()`` is given, or the node that the ``node_name`` keyword argument identifies. ``delay_for_node()``,
+``apply_async_for_node()``, ``delay_on_commit_for_node()`` and ``apply_async_on_commit_for_node()`` take the name of the
+node as their first argument:
 
 .. code-block:: python
 
     from djanquiltdb.decorators.celery import shared_task_for_node
+    from myproject.celery import app
 
 
+    # A task of the app:
+    @app.task_for_node
+    def refresh_exchange_rates():
+        ExchangeRate.objects.refresh()
+
+
+    # The same task, shared:
     @shared_task_for_node
     def refresh_exchange_rates():
         ExchangeRate.objects.refresh()
@@ -164,11 +194,10 @@ argument:
 
 The function receives ``node_name`` only when it declares it by name, and then also when the task is sent through
 ``for_node()``. Sending the task without a node raises ``TaskNodeError``. When the keyword arguments identify a shard,
-the message of the error points at ``shared_task_for_shard``. ``shard_id`` and the keyword argument for a mapping value
-are ordinary keyword arguments for a task of ``shared_task_for_node``. The decorator takes the options of
-``celery.shared_task()``, as ``shared_task_for_shard`` does, but no ``lock``, because the public schema of a node has
-none. ``for_shard()`` on a task of ``shared_task_for_node``, and ``for_node()`` on a task that runs in a shard, raise
-``TypeError``.
+the message of the error points at ``task_for_shard``. ``shard_id`` and the keyword argument for a mapping value are
+ordinary keyword arguments for a task of ``task_for_node``. The method takes the options that ``task_for_shard`` takes,
+but no ``lock``, because the public schema of a node has none. ``for_shard()`` on a task of ``task_for_node``, and
+``for_node()`` on a task that runs in a shard, raise ``TypeError``.
 
 ``TaskShardError`` and ``TaskNodeError`` both inherit from ``TaskQuiltError``, so ``except TaskQuiltError`` catches a
 task without a target of either kind. All three are imported from ``djanquiltdb.utils.celery``.
@@ -211,18 +240,25 @@ Shards in maintenance
 A shard that is being created, moved or purged is in maintenance, and ``use_shard()`` raises ``StateException`` for it.
 The task is then retried with an exponential backoff: after 5, 10, 20, 40 and 60 seconds by default. After the last
 retry it fails with the ``StateException``. The ``max_retries``, ``retry_backoff``, ``retry_backoff_max`` and
-``retry_jitter`` options of the decorator set the retries of one task, and the ``QUILT_CELERY`` settings set the
+``retry_jitter`` options of ``task_for_shard`` set the retries of one task, and the ``QUILT_CELERY`` settings set the
 defaults:
 
 .. code-block:: python
 
+    # A task of the app:
+    @app.task_for_shard(max_retries=20, retry_backoff=10, retry_backoff_max=600)
+    def rebuild_search_index():
+        ...
+
+
+    # The same task, shared:
     @shared_task_for_shard(max_retries=20, retry_backoff=10, retry_backoff_max=600)
     def rebuild_search_index():
         ...
 
 The plugin retries the task with Celery's ``autoretry_for`` option, and adds ``StateException`` to the exceptions that
-are passed to the decorator in ``autoretry_for``. So a ``StateException`` that the function raises itself, such as for
-another mapping value that is in maintenance, is retried too.
+are passed to the method or the decorator in ``autoretry_for``. So a ``StateException`` that the function raises
+itself, such as for another mapping value that is in maintenance, is retried too.
 
 A task that runs eagerly, with ``task_always_eager``, is only retried when ``task_eager_propagates`` is off. When
 ``task_eager_propagates`` is on, the caller receives Celery's ``Retry`` exception, and the task is not retried. The
@@ -241,11 +277,18 @@ for that lock, and once the task holds the shared lock, the shard is read again.
 shard is in maintenance at that point, or has moved. A task of a mapping value waits for the lock of the mapping value,
 and then reads the mapping value and its shard, once. ``StateException`` is raised when the shard is in maintenance, or
 when a command holds or waits for the lock of the shard, because the task does not wait for that lock. In each case,
-the task is retried. A task of ``shared_task_for_node`` holds no lock, because a public schema has none.
+the task is retried. A task of ``task_for_node`` holds no lock, because a public schema has none.
 ``lock=False`` turns the lock off for a task that has to run while these commands run:
 
 .. code-block:: python
 
+    # A task of the app:
+    @app.task_for_shard(lock=False)
+    def record_page_view(page_id):
+        ...
+
+
+    # The same task, shared:
     @shared_task_for_shard(lock=False)
     def record_page_view(page_id):
         ...
@@ -254,15 +297,23 @@ the task is retried. A task of ``shared_task_for_node`` holds no lock, because a
 Inheriting the active shard
 ---------------------------
 
-A task of ``shared_task_for_active_shard`` that is sent without a shard runs in the shard that is active where the task
-is sent. The active shard is the shard of ``use_shard()``, of ``use_shard_for()`` or of a request that the DjanQuiltDB
-middleware wraps. ``shared_task_for_shard(inherit_active_shard=True)`` does the same.
+A task of ``app.task_for_active_shard`` or ``shared_task_for_active_shard`` that is sent without a shard runs in the
+shard that is active where the task is sent. The active shard is the shard of ``use_shard()``, of ``use_shard_for()`` or
+of a request that the DjanQuiltDB middleware wraps. ``task_for_shard(inherit_active_shard=True)`` does the same.
 
 .. code-block:: python
 
     from djanquiltdb.decorators.celery import shared_task_for_active_shard
+    from myproject.celery import app
 
 
+    # A task of the app:
+    @app.task_for_active_shard
+    def recount_invoices():
+        Invoice.objects.recount()
+
+
+    # The same task, shared:
     @shared_task_for_active_shard
     def recount_invoices():
         Invoice.objects.recount()

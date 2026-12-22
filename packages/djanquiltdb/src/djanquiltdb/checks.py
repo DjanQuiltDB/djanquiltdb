@@ -11,6 +11,8 @@ import re
 from django.apps import apps
 from django.conf import settings
 from django.core import checks
+from django.db.models import F, Q, UniqueConstraint
+from django.db.models.constants import LOOKUP_SEP
 from django.urls import URLResolver, get_resolver
 from django.utils.module_loading import import_string
 
@@ -484,6 +486,140 @@ def check_shard_and_mapping_models_are_mirrored(app_configs, **kwargs):
             )
 
     return errors
+
+
+def names_of_fields_in_expression(expression):
+    """
+    Yields the name of each field of the model that ``expression`` refers to, such as ``tenant_slug`` for
+    ``Lower('tenant_slug')``, or for a Q object in it.
+    """
+    if isinstance(expression, Q):
+        for child in expression.children:
+            if isinstance(child, tuple):
+                lookup, value = child
+                yield lookup.split(LOOKUP_SEP)[0]
+                yield from names_of_fields_in_expression(value)
+            else:
+                yield from names_of_fields_in_expression(child)
+    elif isinstance(expression, F):
+        yield expression.name.split(LOOKUP_SEP)[0]
+    elif hasattr(expression, 'get_source_expressions'):
+        for source_expression in expression.get_source_expressions():
+            yield from names_of_fields_in_expression(source_expression)
+
+
+def fields_are_unique_together(model, field_names):
+    """
+    Returns whether no two rows of ``model`` can have the same values in all of ``field_names``: one of them is unique
+    (which includes the primary key and a OneToOneField), or the fields of an entry of unique_together or of a
+    UniqueConstraint without a condition are among them. A UniqueConstraint on expressions, such as
+    ``Lower('tenant_slug')``, counts when every field that its expressions refer to is among them. Each name is read as
+    ``Options.get_field()`` reads it, so the name of a ForeignKey and its attname, such as ``organization`` and
+    ``organization_id``, are the same field.
+    """
+    fields = {model._meta.get_field(field_name) for field_name in field_names}
+
+    if any(field.unique for field in fields):
+        return True
+
+    unique_name_sets = [set(names) for names in model._meta.unique_together]
+
+    for constraint in model._meta.constraints:
+        if not isinstance(constraint, UniqueConstraint) or constraint.condition is not None:
+            continue
+
+        if constraint.fields:
+            unique_name_sets.append(set(constraint.fields))
+        else:
+            unique_name_sets.append(
+                {name for expression in constraint.expressions for name in names_of_fields_in_expression(expression)}
+            )
+
+    return any(
+        {model._meta.get_field(field_name) for field_name in unique_names} <= fields
+        for unique_names in unique_name_sets
+    )
+
+
+_MAPPING_FIELD_NOT_UNIQUE_HINT = (
+    'use_shard_for() and get_shard_for() read one row of the mapping table for a mapping value, so two rows with the '
+    'same mapping value make them fail. Declare the field with unique=True, make it a OneToOneField, or add a '
+    'UniqueConstraint on it or on an expression of it.'
+)
+
+
+_LOOKUP_FIELDS_NOT_UNIQUE_HINT = (
+    'use_shard_for(lookup=...) and get_shard_for(lookup=...) read one row of the mapping table for a lookup value, so '
+    'two rows with the same lookup value make them fail. Declare one of the fields with unique=True, or add a '
+    'UniqueConstraint on the fields, on some of them, or on expressions of them.'
+)
+
+
+_MAPPING_MODEL_NOT_DECORATED_HINT = (
+    "QUILT_DB['MAPPING_MODEL'] names the mapping model, and DjanQuiltDB reads its mapping field from the "
+    '@shard_mapping_model decorator. Decorate the model with it, or name the model that has it.'
+)
+
+
+@checks.register(checks.Tags.models)
+def check_mapping_and_lookup_fields_are_unique(app_configs, **kwargs):
+    """
+    Reports the mapping model when it does not have the @shard_mapping_model decorator, and otherwise when its mapping
+    field is not unique, and when its lookup fields, if they are other fields than the mapping field, are not unique
+    together. When ``app_configs`` is given, the mapping model is only checked when it is a model of one of those apps.
+    """
+    mapping_model = get_mapping_class()
+
+    if mapping_model is None:
+        return []
+
+    if app_configs is not None and mapping_model._meta.app_label not in {config.label for config in app_configs}:
+        return []
+
+    if not hasattr(mapping_model, 'mapping_field'):
+        return [
+            checks.Error(
+                'The mapping model {} does not have the @shard_mapping_model decorator.'.format(
+                    mapping_model._meta.label
+                ),
+                hint=_MAPPING_MODEL_NOT_DECORATED_HINT,
+                obj=mapping_model,
+                id='djanquiltdb.E013',
+            )
+        ]
+
+    messages = []
+    mapping_field = mapping_model.mapping_field
+    lookup_field_names = getattr(mapping_model, 'lookup_field', (mapping_field,))
+
+    if not fields_are_unique_together(mapping_model, [mapping_field]):
+        messages.append(
+            checks.Error(
+                "The mapping field '{}' of the mapping model {} is not unique.".format(
+                    mapping_field, mapping_model._meta.label
+                ),
+                hint=_MAPPING_FIELD_NOT_UNIQUE_HINT,
+                obj=mapping_model,
+                id='djanquiltdb.E011',
+            )
+        )
+
+    if tuple(lookup_field_names) != (mapping_field,) and not fields_are_unique_together(
+        mapping_model, lookup_field_names
+    ):
+        messages.append(
+            checks.Error(
+                'The lookup field {} of the mapping model {} is not unique.'.format(
+                    ', '.join("'{}'".format(field_name) for field_name in lookup_field_names),
+                    mapping_model._meta.label,
+                ),
+                hint=_LOOKUP_FIELDS_NOT_UNIQUE_HINT,
+                obj=mapping_model,
+                id='djanquiltdb.E012',
+            )
+        )
+
+    return messages
 
 
 _NOT_ASYNC_SAFE_HINT = (

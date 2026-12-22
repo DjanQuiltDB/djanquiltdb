@@ -6,7 +6,7 @@ of ``use_shard()`` and ``use_shard_for()`` wait for.
 lock of its mapping value on the node where the mapping table is read. Each reads the state once it holds its lock.
 Taking the exclusive lock before saving a new state therefore waits until every context that is inside the shard has
 left it, and every context that enters later reads the new state. ``move_shard_to_node``, ``move_data_to_shard`` and
-``maintenance`` take and release their locks with these functions.
+``shard_maintenance`` take and release their locks with these functions.
 """
 
 from django.db import connections

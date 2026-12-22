@@ -243,7 +243,7 @@ def single_node_unsharded_model(node):
     return configure
 
 
-def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
+def shard_mapping_model(mapping_field, route_to_primary_db=True, lookup_field=None, lookup_defaults=None):  # noqa: C901
     """
     A decorator for marking a model that maps shards and their content.
     This model will hold the foreignkey to the appropriate Shard model.
@@ -257,12 +257,22 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
     :param route_to_primary_db: The mapping model is mirrored, so it is always written on the primary node. This
         argument decides where it is read: on the primary node when ``True``, the default, and on the active node when
         ``False``.
+    :param lookup_field: Name of the field that people find a tenant by, such as its slug, when the mapping field has
+        another value, such as an internal id, or a tuple of names of fields that find a tenant together, such as
+        ``('slug', 'is_test_tenant')``. The order of the names is the order in which a lookup value gives the values of
+        the fields, as a tuple or on the command line. ``use_shard_for(lookup=...)``, ``get_shard_for(lookup=...)``,
+        ``MappingQuerySet.for_lookup()``, the ``-l`` option of the ``shell`` and ``shard_maintenance`` commands, and
+        ``switch_shard()`` read these fields, which must be unique together. It is the mapping field when it is not
+        given. The model has it as a tuple of names, also when it is given one name.
+    :param lookup_defaults: The values of lookup fields that a lookup value may leave out, by field name, such as
+        ``{'is_test_tenant': False}``. A field with a default comes after every field without one in
+        ``lookup_field``.
 
     :note: Some fields are required to use this model:
 
         * shard: ForeignKey to the Sharding model.
         * state: Single length char field with utils.States as options.
-        * a field that is listed as the 'mapping_field' as argument to the decorator
+        * a field that is listed as the 'mapping_field' as argument to the decorator, which must be unique
 
     :note: This decorator does not determine the sharding mode for this model. Decorate the model with
         ``@mirrored_model()`` too, so that every node has the mapping table.
@@ -337,14 +347,20 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
                     )
                 )
 
-        try:
-            cls._meta.get_field(mapping_field)
-        except FieldDoesNotExist:
-            raise ImproperlyConfigured(
-                "{} model is missing a field named '{}'. Yet it is given as the mapping field.".format(
-                    cls.__name__, mapping_field
+        lookup_field_names = configured_lookup_field_names(cls, mapping_field, lookup_field, lookup_defaults)
+
+        for field_name, role in [
+            (mapping_field, 'mapping field'),
+            *((name, 'lookup field') for name in lookup_field_names),
+        ]:
+            try:
+                cls._meta.get_field(field_name)
+            except FieldDoesNotExist:
+                raise ImproperlyConfigured(
+                    "{} model is missing a field named '{}'. Yet it is given as the {}.".format(
+                        cls.__name__, field_name, role
+                    )
                 )
-            )
 
         try:
             state_field = cls._meta.get_field('state')
@@ -380,10 +396,59 @@ def shard_mapping_model(mapping_field, route_to_primary_db=True):  # noqa: C901
             shard_mapping_models = True
 
         cls.mapping_field = mapping_field
+        cls.lookup_field = lookup_field_names
+        cls.lookup_defaults = dict(lookup_defaults or {})
         cls.route_to_primary_db = route_to_primary_db
         return cls
 
     return configure
+
+
+def configured_lookup_field_names(cls, mapping_field, lookup_field, lookup_defaults):
+    """
+    Returns the names of the lookup fields of the mapping model ``cls`` as a tuple: those of ``lookup_field``, or the
+    mapping field when it is None. Raises ImproperlyConfigured when ``lookup_field`` names no field or a field twice,
+    when ``lookup_defaults`` has a field that is not a lookup field or is given without ``lookup_field``, and when a
+    field with a default comes before a field without one.
+    """
+    if lookup_field is None:
+        if lookup_defaults:
+            raise ImproperlyConfigured(
+                'The lookup_defaults of the {} model needs a lookup_field, the fields that it gives defaults '
+                'for.'.format(cls.__name__)
+            )
+
+        return (mapping_field,)
+
+    field_names = (lookup_field,) if isinstance(lookup_field, str) else tuple(lookup_field)
+
+    if not field_names:
+        raise ImproperlyConfigured('The lookup field of the {} model names no field.'.format(cls.__name__))
+
+    for field_name in field_names:
+        if field_names.count(field_name) > 1:
+            raise ImproperlyConfigured(
+                "The lookup field of the {} model names the field '{}' more than once.".format(cls.__name__, field_name)
+            )
+
+    defaults = lookup_defaults or {}
+
+    for field_name in defaults:
+        if field_name not in field_names:
+            raise ImproperlyConfigured(
+                "The lookup_defaults of the {} model has '{}', which is not a lookup field.".format(
+                    cls.__name__, field_name
+                )
+            )
+
+    for field_name, next_field_name in zip(field_names, field_names[1:]):
+        if field_name in defaults and next_field_name not in defaults:
+            raise ImproperlyConfigured(
+                "The lookup field '{}' of the {} model has a default, and '{}' after it has none. Put the fields with "
+                'a default last.'.format(field_name, cls.__name__, next_field_name)
+            )
+
+    return field_names
 
 
 def sharded_model():

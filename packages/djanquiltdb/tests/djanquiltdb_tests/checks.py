@@ -10,6 +10,7 @@ from django.core.checks.registry import CheckRegistry, registry
 from django.core.management import call_command, get_commands, load_command_class
 from django.core.management.base import SystemCheckError
 from django.db import models, router
+from django.db.models.functions import Lower
 from django.test import SimpleTestCase, override_settings
 from django.test.utils import isolate_apps, override_system_checks
 from django.utils.decorators import async_only_middleware
@@ -20,6 +21,7 @@ from djanquiltdb.apps import _patch_checks
 from djanquiltdb.checks import (
     MUTE_SETTING,
     PGTRIGGER_APP_NAME,
+    check_mapping_and_lookup_fields_are_unique,
     check_middleware_is_sync_capable,
     check_models_have_a_sharding_mode,
     check_models_on_a_single_node,
@@ -30,6 +32,7 @@ from djanquiltdb.checks import (
     check_trigger_writes_stay_in_their_sharding_mode,
     check_views_are_sync,
     cross_mode_trigger_messages,
+    names_of_fields_in_expression,
     written_tables,
 )
 from djanquiltdb.decorators import (
@@ -580,8 +583,445 @@ class ShardAndMappingModelsAreMirroredCheckTestCase(SimpleTestCase):
         self.assertEqual(messages, [])
 
 
+@isolate_apps('djanquiltdb')
+class MappingFieldIsUniqueCheckTestCase(SimpleTestCase):
+    def check_mapping_model(self, mapping_model):
+        """
+        Returns the ids and objects of the messages that the check gives while ``mapping_model`` is the mapping model of
+        the project.
+        """
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=mapping_model):
+            return ids_and_objects(check_mapping_and_lookup_fields_are_unique(None))
+
+    def test_check_is_registered(self):
+        """
+        Case: The app config has been readied, as it is for every test run.
+        Expected: The check is part of Django's check registry.
+        """
+        self.assertIn(check_mapping_and_lookup_fields_are_unique, registry.get_checks())
+
+    def test_the_mapping_model_of_this_suite_passes(self):
+        """
+        Case: The check runs for the mapping model of the test project.
+        Expected: No messages.
+        """
+        self.assertEqual(check_mapping_and_lookup_fields_are_unique(None), [])
+
+    @override_sharding_setting('MAPPING_MODEL')
+    def test_a_project_without_a_mapping_model(self):
+        """
+        Case: The check runs in a project without QUILT_DB['MAPPING_MODEL'].
+        Expected: No messages.
+        """
+        self.assertEqual(check_mapping_and_lookup_fields_are_unique(None), [])
+
+    def test_a_mapping_field_that_is_not_unique(self):
+        """
+        Case: The mapping field of the mapping model is a plain field without unique=True.
+        Expected: djanquiltdb.E011 for the mapping model, whose message names the field.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=TenantShard):
+            messages = check_mapping_and_lookup_fields_are_unique(None)
+
+        self.assertEqual(ids_and_objects(messages), [('djanquiltdb.E011', TenantShard)])
+        self.assertIn("'tenant_id'", messages[0].msg)
+
+    def test_a_foreign_key_that_is_not_unique(self):
+        """
+        Case: The mapping field is a ForeignKey to a public model, which allows several rows for one tenant.
+        Expected: djanquiltdb.E011.
+        """
+
+        class TenantShard(models.Model):
+            organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='+')
+
+            mapping_field = 'organization'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [('djanquiltdb.E011', TenantShard)])
+
+    def test_a_conditional_unique_constraint_does_not_make_it_unique(self):
+        """
+        Case: A UniqueConstraint on the mapping field has a condition, so it allows duplicates outside the condition.
+        Expected: djanquiltdb.E011.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+            state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [
+                    models.UniqueConstraint(
+                        fields=['tenant_id'], condition=models.Q(state=State.ACTIVE), name='active_tenant_id'
+                    )
+                ]
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [('djanquiltdb.E011', TenantShard)])
+
+    def test_mapping_fields_that_are_unique(self):
+        """
+        Case: The mapping field is declared unique in each of the ways that Django offers: unique=True, the primary key,
+              a OneToOneField, unique_together, and an unconditional UniqueConstraint.
+        Expected: No messages for any of them.
+        """
+
+        class UniqueTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        class PrimaryKeyTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(primary_key=True)
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        class OneToOneTenantShard(models.Model):
+            organization = models.OneToOneField(Organization, on_delete=models.CASCADE, related_name='+')
+
+            mapping_field = 'organization'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        class UniqueTogetherTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                unique_together = [('tenant_id',)]
+
+        class UniqueConstraintTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [models.UniqueConstraint(fields=['tenant_id'], name='unique_tenant_id')]
+
+        for mapping_model in (
+            UniqueTenantShard,
+            PrimaryKeyTenantShard,
+            OneToOneTenantShard,
+            UniqueTogetherTenantShard,
+            UniqueConstraintTenantShard,
+        ):
+            with self.subTest(mapping_model=mapping_model.__name__):
+                self.assertEqual(self.check_mapping_model(mapping_model), [])
+
+    def test_a_foreign_key_that_the_decorator_and_the_constraint_name_differently(self):
+        """
+        Case: The mapping field is a ForeignKey that the decorator names by its attname, organization_id, and that a
+              UniqueConstraint names by its name, organization, or the other way round.
+        Expected: No messages for either, because both names are the same field.
+        """
+
+        class AttnameTenantShard(models.Model):
+            organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='+')
+
+            mapping_field = 'organization_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [models.UniqueConstraint(fields=['organization'], name='unique_organization')]
+
+        class NameTenantShard(models.Model):
+            organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='+')
+
+            mapping_field = 'organization'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                unique_together = [('organization_id',)]
+
+        for mapping_model in (AttnameTenantShard, NameTenantShard):
+            with self.subTest(mapping_model=mapping_model.__name__):
+                self.assertEqual(self.check_mapping_model(mapping_model), [])
+
+    def test_a_unique_expression_of_the_mapping_field(self):
+        """
+        Case: A UniqueConstraint without a condition on Lower('tenant_slug') makes the mapping field tenant_slug unique
+              regardless of case.
+        Expected: No messages, because two rows with the same tenant_slug have the same Lower('tenant_slug') too.
+        """
+
+        class TenantShard(models.Model):
+            tenant_slug = models.SlugField()
+
+            mapping_field = 'tenant_slug'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [models.UniqueConstraint(Lower('tenant_slug'), name='unique_lower_tenant_slug')]
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [])
+
+    def test_unique_expressions_that_do_not_make_the_mapping_field_unique(self):
+        """
+        Case: A UniqueConstraint on an expression has a condition, refers to another field only, or refers to the
+              mapping field and another field.
+        Expected: djanquiltdb.E011 for each of them.
+        """
+
+        class ConditionalTenantShard(models.Model):
+            tenant_slug = models.SlugField()
+            state = models.CharField(choices=STATES, max_length=1, default=State.ACTIVE)
+
+            mapping_field = 'tenant_slug'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [
+                    models.UniqueConstraint(
+                        Lower('tenant_slug'), condition=models.Q(state=State.ACTIVE), name='active_lower_tenant_slug'
+                    )
+                ]
+
+        class OtherFieldTenantShard(models.Model):
+            tenant_slug = models.SlugField()
+            tenant_name = models.CharField(max_length=100)
+
+            mapping_field = 'tenant_slug'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [models.UniqueConstraint(Lower('tenant_name'), name='unique_lower_tenant_name')]
+
+        class TwoFieldsTenantShard(models.Model):
+            tenant_slug = models.SlugField()
+            tenant_name = models.CharField(max_length=100)
+
+            mapping_field = 'tenant_slug'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [
+                    models.UniqueConstraint(Lower('tenant_slug'), 'tenant_name', name='unique_slug_and_tenant_name')
+                ]
+
+        for mapping_model in (ConditionalTenantShard, OtherFieldTenantShard, TwoFieldsTenantShard):
+            with self.subTest(mapping_model=mapping_model.__name__):
+                self.assertEqual(self.check_mapping_model(mapping_model), [('djanquiltdb.E011', mapping_model)])
+
+    def test_a_mapping_model_without_the_decorator(self):
+        """
+        Case: QUILT_DB['MAPPING_MODEL'] names a model without @shard_mapping_model, so the model has no mapping field.
+        Expected: Only djanquiltdb.E013, whose message names the decorator, instead of an AttributeError.
+        """
+
+        class TenantShard(models.Model):
+            tenant_slug = models.SlugField()
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=TenantShard):
+            messages = check_mapping_and_lookup_fields_are_unique(None)
+
+        self.assertEqual(ids_and_objects(messages), [('djanquiltdb.E013', TenantShard)])
+        self.assertIn('@shard_mapping_model', messages[0].msg)
+
+    def test_only_the_models_of_the_given_apps_are_checked(self):
+        """
+        Case: The check runs for the example app only, while the mapping model of the djanquiltdb app has a mapping
+              field that is not unique, as `manage.py check example` runs it.
+        Expected: No messages, because the mapping model is not a model of the example app.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+
+            mapping_field = 'tenant_id'
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=TenantShard):
+            messages = check_mapping_and_lookup_fields_are_unique([apps.get_app_config('example')])
+
+        self.assertEqual(messages, [])
+
+
+@isolate_apps('djanquiltdb')
+class LookupFieldIsUniqueCheckTestCase(SimpleTestCase):
+    def check_mapping_model(self, mapping_model):
+        """
+        Returns the ids and objects of the messages that the check gives while ``mapping_model`` is the mapping model of
+        the project.
+        """
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=mapping_model):
+            return ids_and_objects(check_mapping_and_lookup_fields_are_unique(None))
+
+    def test_lookup_fields_that_are_not_unique_together(self):
+        """
+        Case: The lookup field is tenant_slug and is_test_tenant, and no constraint makes them unique together.
+        Expected: djanquiltdb.E012 for the mapping model, whose message names both fields.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+            tenant_slug = models.SlugField()
+            is_test_tenant = models.BooleanField(default=False)
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_slug', 'is_test_tenant')
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        with mock.patch('djanquiltdb.checks.get_mapping_class', return_value=TenantShard):
+            messages = check_mapping_and_lookup_fields_are_unique(None)
+
+        self.assertEqual(ids_and_objects(messages), [('djanquiltdb.E012', TenantShard)])
+        self.assertIn("'tenant_slug', 'is_test_tenant'", messages[0].msg)
+
+    def test_a_single_lookup_field_that_is_not_unique(self):
+        """
+        Case: The lookup field is tenant_slug, which is not unique.
+        Expected: djanquiltdb.E012.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+            tenant_slug = models.SlugField()
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_slug',)
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [('djanquiltdb.E012', TenantShard)])
+
+    def test_lookup_fields_that_are_unique_together(self):
+        """
+        Case: The lookup field is tenant_slug and is_test_tenant, which a UniqueConstraint covers, or of which
+              tenant_slug is unique on its own.
+        Expected: No messages for either.
+        """
+
+        class ConstrainedTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+            tenant_slug = models.SlugField()
+            is_test_tenant = models.BooleanField(default=False)
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_slug', 'is_test_tenant')
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [
+                    models.UniqueConstraint(
+                        fields=['tenant_slug', 'is_test_tenant'], name='unique_slug_per_environment'
+                    )
+                ]
+
+        class UniqueSlugTenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+            tenant_slug = models.SlugField(unique=True)
+            is_test_tenant = models.BooleanField(default=False)
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_slug', 'is_test_tenant')
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        for mapping_model in (ConstrainedTenantShard, UniqueSlugTenantShard):
+            with self.subTest(mapping_model=mapping_model.__name__):
+                self.assertEqual(self.check_mapping_model(mapping_model), [])
+
+    def test_lookup_fields_that_a_unique_expression_covers(self):
+        """
+        Case: The lookup field is tenant_slug and is_test_tenant, and a UniqueConstraint without a condition covers
+              Lower('tenant_slug') and is_test_tenant.
+        Expected: No messages, because two rows with the same lookup value have the same values in the constraint too.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField(unique=True)
+            tenant_slug = models.SlugField()
+            is_test_tenant = models.BooleanField(default=False)
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_slug', 'is_test_tenant')
+
+            class Meta:
+                app_label = 'djanquiltdb'
+                constraints = [
+                    models.UniqueConstraint(
+                        Lower('tenant_slug'), 'is_test_tenant', name='unique_lower_slug_per_environment'
+                    )
+                ]
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [])
+
+    def test_a_lookup_field_that_is_the_mapping_field_is_reported_once(self):
+        """
+        Case: The lookup field is the mapping field, as it is when the decorator is not given a lookup field, and the
+              mapping field is not unique.
+        Expected: Only djanquiltdb.E011, for the mapping field.
+        """
+
+        class TenantShard(models.Model):
+            tenant_id = models.PositiveIntegerField()
+
+            mapping_field = 'tenant_id'
+            lookup_field = ('tenant_id',)
+
+            class Meta:
+                app_label = 'djanquiltdb'
+
+        self.assertEqual(self.check_mapping_model(TenantShard), [('djanquiltdb.E011', TenantShard)])
+
+
 def ids_and_objects(messages):
     return [(message.id, message.obj) for message in messages]
+
+
+class NamesOfFieldsInExpressionTestCase(SimpleTestCase):
+    def test_fields_of_functions_f_objects_and_q_objects(self):
+        """
+        Case: Expressions that refer to fields through a function, an F object across a relation, and a Q object with a
+              nested Q object and an F object as a value.
+        Expected: The name of each field of the model that they refer to, without the part after the relation.
+        """
+        expressions_and_names = [
+            (Lower('tenant_slug'), ['tenant_slug']),
+            (models.F('organization__name'), ['organization']),
+            (
+                models.Q(tenant_slug=models.F('tenant_name')) & ~models.Q(is_test_tenant=True),
+                ['tenant_slug', 'tenant_name', 'is_test_tenant'],
+            ),
+            (models.Value('acme'), []),
+        ]
+
+        for expression, names in expressions_and_names:
+            with self.subTest(expression=expression):
+                self.assertEqual(list(names_of_fields_in_expression(expression)), names)
 
 
 class ModelsHaveAShardingModeCheckTestCase(SimpleTestCase):
